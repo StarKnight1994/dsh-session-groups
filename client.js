@@ -269,13 +269,67 @@ window.__ModuleLoader__.load({
       return liveInflight
     }
 
+    // 客户端实时源：sessions.list 快照里每行自带 running（与官方侧栏同一个真源），
+    // uiSession.sessionStatus 再补 pendingInteraction。Host 的 /live-status 只作兜底。
+    let liveClient = {}
+
+    function pendingKind(pi) {
+      if (!pi) return null
+      const k = String(pi.kind || pi.type || pi.source || 'question')
+      if (k === 'approval') return 'approval'
+      if (k === 'plan-review' || k === 'plan') return 'plan-review'
+      return 'question'
+    }
+
+    function readLiveStatus() {
+      const out = {}
+      try {
+        const svc = serviceCtx && serviceCtx.sessions
+        const raw = svc && svc.list
+        const list = raw && typeof raw.getSnapshot === 'function' ? raw.getSnapshot() : raw
+        if (list && list.byId) {
+          const ids = Array.isArray(list.ids) && list.ids.length ? list.ids : Object.keys(list.byId)
+          for (let i = 0; i < ids.length; i += 1) {
+            const row = list.byId[ids[i]]
+            if (row && row.running) out[ids[i]] = { running: true }
+          }
+        } else if (Array.isArray(list)) {
+          for (let i = 0; i < list.length; i += 1) {
+            const row = list[i]
+            if (row && row.running && (row.id || row.sessionId)) out[row.id || row.sessionId] = { running: true }
+          }
+        }
+      } catch (err) {
+        /* 旧版本可能没有 sessions.list 快照，忽略 */
+      }
+      try {
+        const ui = serviceCtx && serviceCtx.uiSession
+        const rawStatus = ui && ui.sessionStatus
+        const snap = rawStatus && typeof rawStatus.getSnapshot === 'function' ? rawStatus.getSnapshot() : rawStatus
+        if (snap && typeof snap.forEach === 'function') {
+          snap.forEach((st, id) => {
+            if (!st) return
+            const cur = out[id] || {}
+            if (st.running) cur.running = true
+            const kind = pendingKind(st.pendingInteraction)
+            if (kind) cur.pendingInteraction = kind
+            out[id] = cur
+          })
+        }
+      } catch (err) {
+        /* uiSession 不可用时保持旧行为 */
+      }
+      return out
+    }
+
     function statusOf(id) {
-      const s = liveMap[id]
-      if (!s) return null
-      if (s.pendingInteraction === 'approval') return { color: DOT.ask, label: '等待审批' }
-      if (s.pendingInteraction === 'plan-review') return { color: DOT.ask, label: '等待确认计划' }
-      if (s.pendingInteraction === 'question' || s.waitingAnswer) return { color: DOT.ask, label: '等待回答' }
-      if (s.running) return { color: DOT.run, label: '运行中' }
+      const c = liveClient[id] || {}
+      const s = liveMap[id] || {}
+      const pending = c.pendingInteraction || (s.waitingAnswer ? 'question' : s.pendingInteraction)
+      if (pending === 'approval') return { color: DOT.ask, label: '等待审批' }
+      if (pending === 'plan-review') return { color: DOT.ask, label: '等待确认计划' }
+      if (pending === 'question') return { color: DOT.ask, label: '等待回答' }
+      if (c.running === true || s.running) return { color: DOT.run, label: '运行中' }
       return null
     }
 
@@ -1126,16 +1180,57 @@ window.__ModuleLoader__.load({
       }, [load])
 
       React.useEffect(() => {
+        // 实时源优先：sessions.list 每行自带 running（官方侧栏同源），uiSession 补 pendingInteraction。
+        const refreshClient = () => {
+          const next = readLiveStatus()
+          const prev = liveClient
+          let changed = Object.keys(next).length !== Object.keys(prev).length
+          if (!changed) {
+            const keys = Object.keys(next)
+            for (let i = 0; i < keys.length; i += 1) {
+              const a = next[keys[i]]
+              const b = prev[keys[i]]
+              if (!b || !!a.running !== !!b.running || a.pendingInteraction !== b.pendingInteraction) {
+                changed = true
+                break
+              }
+            }
+          }
+          liveClient = next
+          if (changed) bumpLive((n) => n + 1)
+        }
+        const disposers = []
+        try {
+          const svc = serviceCtx && serviceCtx.sessions
+          if (svc && svc.list && svc.list.subscribe) disposers.push(svc.list.subscribe(refreshClient))
+        } catch (err) {
+          /* ignore */
+        }
+        try {
+          const ui = serviceCtx && serviceCtx.uiSession
+          if (ui && ui.sessionStatus && ui.sessionStatus.subscribe) disposers.push(ui.sessionStatus.subscribe(refreshClient))
+        } catch (err) {
+          /* ignore */
+        }
+        refreshClient()
         const tick = () => {
           fetchLiveStatus()
+          refreshClient()
         }
         tick()
-        const timer = window.setInterval(tick, 8000)
+        const timer = window.setInterval(tick, 3000)
         const fn = () => bumpLive((n) => n + 1)
         liveListeners.add(fn)
         return () => {
           window.clearInterval(timer)
           liveListeners.delete(fn)
+          disposers.forEach((d) => {
+            try {
+              d()
+            } catch (err) {
+              /* ignore */
+            }
+          })
         }
       }, [])
 
