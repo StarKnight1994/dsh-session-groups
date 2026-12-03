@@ -1,0 +1,3 @@
+- insert:
+    - id: session-groups
+      name: dsh-session-groups

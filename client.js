@@ -1,0 +1,1747 @@
+/**
+ * dsh-session-groups — client half
+ *
+ * 左侧栏「自定义分组」：把会话按标题分到自建分组里（纯虚拟，只存 localStorage），
+ * 支持多层嵌套、拖拽排序、右键菜单、填充色。不修改磁盘、不修改官方包。
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-session-groups',
+  factory: (require) => {
+    var module = { exports: {} }
+    var exports = module.exports
+    let React = require('react')
+
+    const h = React.createElement
+
+    const PANEL_ID = 'session-groups'
+    const LS_KEY = 'dsh.session-groups.v1'
+    const API = '/session-groups-api'
+    const ACCENT = '#4f6ef7'
+    const ACCENT_SOFT = 'rgba(79,110,247,.16)'
+    const DRAG_TYPE = 'application/x-dsh-session'
+    const DRAG_TYPE_GROUP = 'application/x-dsh-group'
+    const inject = ['slots', 'layout', 'uiWorkspace']
+
+    const SWATCHES = ['#4f6ef7', '#2fb67c', '#e0a33a', '#e2726e', '#a77bf3', '#3aa6c9', '#8a94a6']
+
+    let serviceCtx = null
+    let lastOpenedId = ''
+    let pendingEditId = null
+
+    /* ------------------------------------------------------------ utils */
+
+    function text(value, max = 200) {
+      const s = String(value == null ? '' : value)
+      return s.length > max ? s.slice(0, max) + '…' : s
+    }
+
+    function clamp(value, min, max) {
+      return Math.max(min, Math.min(max, value))
+    }
+
+    function relTime(ts) {
+      if (!ts) return ''
+      const t = typeof ts === 'number' ? ts : Date.parse(ts)
+      if (!Number.isFinite(t)) return ''
+      const diff = Date.now() - t
+      if (diff < 60e3) return '刚刚'
+      if (diff < 3600e3) return Math.floor(diff / 60e3) + ' 分'
+      if (diff < 86400e3) return Math.floor(diff / 3600e3) + ' 小时'
+      if (diff < 30 * 86400e3) return Math.floor(diff / 86400e3) + ' 天'
+      const d = new Date(t)
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+    }
+
+    function uid() {
+      return 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+    }
+
+    function hexColor(value) {
+      const s = String(value || '')
+      return /^#[0-9a-fA-F]{6}$/.test(s) ? s : ''
+    }
+
+    function tint(color, alpha) {
+      const c = hexColor(color)
+      if (!c) return ''
+      return 'color-mix(in srgb, ' + c + ' ' + Math.round(alpha * 100) + '%, transparent)'
+    }
+
+    /* ----------------------------------------------------------- config */
+
+    function normalizeConfig(raw) {
+      const base = {
+        version: 5,
+        mode: 'custom',
+        searchOpen: false,
+        archivedOpen: false,
+        poolOpen: true,
+        groups: [],
+        pool: [],
+        sessionColors: {}
+      }
+      const src = raw && typeof raw === 'object' ? raw : {}
+      const out = Object.assign(base, {})
+      out.mode = src.mode === 'official' ? 'official' : 'custom'
+      out.searchOpen = !!src.searchOpen
+      out.archivedOpen = !!src.archivedOpen
+      out.poolOpen = src.poolOpen !== false
+      const seen = new Set()
+      const validParent = new Set()
+      const list = Array.isArray(src.groups) ? src.groups : []
+      const groups = []
+      for (let i = 0; i < list.length; i += 1) {
+        const g = list[i]
+        if (!g || typeof g !== 'object') continue
+        const id = String(g.id || uid()).slice(0, 40)
+        if (validParent.has(id)) continue
+        validParent.add(id)
+        const ids = []
+        const arr = Array.isArray(g.sessionIds) ? g.sessionIds : []
+        for (let j = 0; j < arr.length; j += 1) {
+          const sid = String(arr[j] || '')
+          if (!sid || seen.has(sid)) continue
+          seen.add(sid)
+          ids.push(sid)
+        }
+        groups.push({
+          id,
+          name: String(g.name || '新建分组').slice(0, 60) || '新建分组',
+          parentId: g.parentId ? String(g.parentId).slice(0, 40) : null,
+          order: Number.isFinite(g.order) ? g.order : i,
+          collapsed: !!g.collapsed,
+          sessionIds: ids,
+          color: hexColor(g.color)
+        })
+      }
+      for (let i = 0; i < groups.length; i += 1) {
+        if (groups[i].parentId && !validParent.has(groups[i].parentId)) groups[i].parentId = null
+      }
+      const pool = []
+      const poolSrc = Array.isArray(src.pool) ? src.pool : []
+      for (let j = 0; j < poolSrc.length; j += 1) {
+        const sid = String(poolSrc[j] || '')
+        if (!sid || seen.has(sid)) continue
+        seen.add(sid)
+        pool.push(sid)
+      }
+      if (!groups.length && !pool.length && Array.isArray(src.assign)) {
+        // legacy v2 shape: assign: { [sessionId]: groupId }
+        for (let i = 0; i < src.assign.length; i += 1) {
+          const e = src.assign[i] || {}
+          const gid = String(e.groupId || '')
+          const g = groups.filter((x) => x.id === gid)[0]
+          if (g && !seen.has(String(e.sessionId))) {
+            seen.add(String(e.sessionId))
+            g.sessionIds.push(String(e.sessionId))
+          }
+        }
+      }
+      out.groups = groups
+      out.pool = pool
+      const colors = {}
+      const csrc = src.sessionColors && typeof src.sessionColors === 'object' ? src.sessionColors : {}
+      Object.keys(csrc).forEach((key) => {
+        const c = hexColor(csrc[key])
+        if (c) colors[String(key)] = c
+      })
+      out.sessionColors = colors
+      return out
+    }
+
+    function loadConfig() {
+      try {
+        const raw = window.localStorage.getItem(LS_KEY)
+        return normalizeConfig(raw ? JSON.parse(raw) : null)
+      } catch (err) {
+        console.warn('[session-groups] load config failed', err)
+        return normalizeConfig(null)
+      }
+    }
+
+    let saveTimer = null
+
+    function saveConfig(config) {
+      if (saveTimer) return
+      saveTimer = setTimeout(() => {
+        saveTimer = null
+        try {
+          window.localStorage.setItem(LS_KEY, JSON.stringify(config))
+        } catch (err) {
+          console.warn('[session-groups] save config failed', err)
+        }
+      }, 120)
+    }
+
+    let storeState = null
+    const storeListeners = new Set()
+
+    function readStore() {
+      if (!storeState) storeState = loadConfig()
+      return storeState
+    }
+
+    function writeStore(next) {
+      storeState = normalizeConfig(next)
+      saveConfig(storeState)
+      storeListeners.forEach((fn) => {
+        try {
+          fn()
+        } catch (err) {
+          console.warn('[session-groups] listener failed', err)
+        }
+      })
+      return storeState
+    }
+
+    function useStore() {
+      const [, force] = React.useState(0)
+      React.useEffect(() => {
+        const fn = () => force((v) => v + 1)
+        storeListeners.add(fn)
+        return () => storeListeners.delete(fn)
+      }, [])
+      return readStore()
+    }
+
+    try {
+      window.addEventListener('storage', (ev) => {
+        if (ev && ev.key === LS_KEY) {
+          storeState = null
+          readStore()
+          storeListeners.forEach((fn) => {
+            try {
+              fn()
+            } catch (err) {
+              console.warn('[session-groups] listener failed', err)
+            }
+          })
+        }
+      })
+    } catch (err) {
+      console.warn('[session-groups] storage listener failed', err)
+    }
+
+    /* ------------------------------------------------------------- drag */
+
+    let dragPayload = null
+
+    /* ---------------------------------------------------------- live status */
+    // Host 的 /live-status 只给可靠信号：running（有正在执行的 step）、waitingAnswer（active 的提问）。
+    // 审批中/已完成在投影缓存里没有稳定字段，先不猜，避免黄绿灯乱跳。
+    const DOT = {
+      run: '#4f6ef7',
+      ask: '#e0a44a'
+    }
+    let liveMap = {}
+    let liveAt = 0
+    let liveInflight = null
+    const liveListeners = new Set()
+
+    function liveNotify() {
+      liveListeners.forEach((fn) => {
+        try {
+          fn()
+        } catch (err) {
+          /* ignore */
+        }
+      })
+    }
+
+    function fetchLiveStatus(force) {
+      if (!force && Date.now() - liveAt < 7000) return Promise.resolve(liveMap)
+      if (liveInflight) return liveInflight
+      liveInflight = fetch(API + '/live-status', { headers: { accept: 'application/json' } })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && data.ok && data.sessions) {
+            liveMap = data.sessions
+            liveAt = Date.now()
+            liveNotify()
+          }
+          return liveMap
+        })
+        .catch(() => liveMap)
+        .then((v) => {
+          liveInflight = null
+          return v
+        })
+      return liveInflight
+    }
+
+    function statusOf(id) {
+      const s = liveMap[id]
+      if (!s) return null
+      if (s.pendingInteraction === 'approval') return { color: DOT.ask, label: '等待审批' }
+      if (s.pendingInteraction === 'plan-review') return { color: DOT.ask, label: '等待确认计划' }
+      if (s.pendingInteraction === 'question' || s.waitingAnswer) return { color: DOT.ask, label: '等待回答' }
+      if (s.running) return { color: DOT.run, label: '运行中' }
+      return null
+    }
+
+    function isSessionDrag(e) {
+      if (dragPayload && dragPayload.kind === 'session') return true
+      try {
+        const types = e && e.dataTransfer && e.dataTransfer.types
+        if (!types) return false
+        for (let i = 0; i < types.length; i += 1) if (types[i] === DRAG_TYPE) return true
+        return false
+      } catch (err) {
+        return false
+      }
+    }
+
+    function isGroupDrag(e) {
+      if (dragPayload && dragPayload.kind === 'group') return true
+      try {
+        const types = e && e.dataTransfer && e.dataTransfer.types
+        if (!types) return false
+        for (let i = 0; i < types.length; i += 1) if (types[i] === DRAG_TYPE_GROUP) return true
+        return false
+      } catch (err) {
+        return false
+      }
+    }
+
+    let lastOpenedTs = 0
+
+    function service() {
+      if (!serviceCtx) return null
+      try {
+        return serviceCtx.uiWorkspace || serviceCtx.get('uiWorkspace') || null
+      } catch (err) {
+        return null
+      }
+    }
+
+    function openSessionById(id) {
+      const ws = service()
+      const tryCall = (name) => {
+        if (!ws || typeof ws[name] !== 'function') return false
+        try {
+          ws[name](id)
+          return true
+        } catch (err) {
+          console.warn('[session-groups] ' + name + ' failed', err)
+        }
+        return false
+      }
+      if (tryCall('openSession') || tryCall('open')) {
+        lastOpenedId = id
+        lastOpenedTs = Date.now()
+        console.info('[session-groups] open', id)
+        return true
+      }
+      console.warn('[session-groups] no uiWorkspace service, cannot open', id)
+      return false
+    }
+
+    async function copyText(value) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(value)
+          return true
+        }
+      } catch (err) {
+        console.warn('[session-groups] clipboard failed', err)
+      }
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = value
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        const ok = document.execCommand('copy')
+        ta.remove()
+        return ok
+      } catch (err) {
+        return false
+      }
+    }
+
+    /* ---------------------------------------------------------- geometry */
+
+    function regionArea() {
+      if (typeof document === 'undefined') return null
+      return document.querySelector('[class*="regionArea"]')
+    }
+
+    function headerRow() {
+      if (typeof document === 'undefined') return null
+      return document.querySelector('[data-sidebar-workspace-header]')
+    }
+
+    // 官方工作区区域经常只有内容那么高（折叠后更矮），面板到底能铺多高要看它的滚动容器。
+    // 这里取 regionArea 的父容器底边（侧栏滚动区底部，正好在页脚上方），拿不到再退回窗口底 - 48。
+    function panelBottomLimit(fallback) {
+      if (typeof window === 'undefined') return fallback || 0
+      const vh = window.innerHeight || 800
+      let bottom = 0
+      try {
+        const el = regionArea()
+        const host = el && el.parentElement
+        if (host) {
+          const r = host.getBoundingClientRect()
+          if (r && r.height > 40) bottom = r.bottom
+        }
+      } catch {
+        /* ignore */
+      }
+      if (!bottom) bottom = vh - 48
+      return Math.min(vh - 40, Math.max(fallback || 0, bottom))
+    }
+
+    function rectOf(el) {
+      if (!el || typeof getComputedStyle === 'undefined') return null
+      const cs = getComputedStyle(el)
+      if (cs.display === 'none') return null
+      const r = el.getBoundingClientRect()
+      if (!r || r.width < 40 || r.height < 20) return null
+      return { left: r.left, top: r.top, width: r.width, height: r.height, right: r.right, bottom: r.bottom }
+    }
+
+    function paletteOf(el) {
+      const fallback = { bg: 'transparent', fg: '' }
+      if (!el) return fallback
+      let node = el
+      for (let i = 0; i < 12 && node; i += 1) {
+        const cs = getComputedStyle(node)
+        if (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent') {
+          return { bg: cs.backgroundColor, fg: cs.color || '' }
+        }
+        node = node.parentElement
+      }
+      return { bg: fallback.bg, fg: fallback.fg }
+    }
+
+    function useWindowSize() {
+      const [size, setSize] = React.useState(() => ({ w: window.innerWidth || 1200, h: window.innerHeight || 800 }))
+      React.useEffect(() => {
+        const onResize = () => setSize({ w: window.innerWidth || 1200, h: window.innerHeight || 800 })
+        window.addEventListener('resize', onResize)
+        return () => window.removeEventListener('resize', onResize)
+      }, [])
+      return size
+    }
+
+    function useRegion(follow) {
+      const [area, setArea] = React.useState(() => (follow ? rectOf(regionArea()) : null))
+      const [pal, setPal] = React.useState(() => paletteOf(regionArea()))
+      React.useEffect(() => {
+        let alive = true
+        const read = () => {
+          if (!alive) return
+          const el = regionArea()
+          const next = follow ? rectOf(el) : null
+          setArea((prev) => {
+            if (!next && !prev) return prev
+            if (next && prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height) return prev
+            return next
+          })
+          const p = paletteOf(el)
+          setPal((prev) => (prev.bg === p.bg && prev.fg === p.fg ? prev : p))
+        }
+        read()
+        const timer = window.setInterval(read, 700)
+        return () => {
+          alive = false
+          window.clearInterval(timer)
+        }
+      }, [follow])
+      return { area, pal }
+    }
+
+    function useHeader(follow) {
+      const [box, setBox] = React.useState(() => (follow ? rectOf(headerRow()) : null))
+      React.useEffect(() => {
+        let alive = true
+        const read = () => {
+          if (!alive) return
+          const next = follow ? rectOf(headerRow()) : null
+          setBox((prev) => {
+            if (!next && !prev) return prev
+            if (next && prev && prev.left === next.left && prev.top === next.top && prev.height === next.height) return prev
+            return next
+          })
+        }
+        read()
+        const timer = window.setInterval(read, 700)
+        return () => {
+          alive = false
+          window.clearInterval(timer)
+        }
+      }, [follow])
+      return box
+    }
+
+    let lastBoxCache = null
+    let lastHeaderCache = null
+    let lastCacheAt = 0
+
+    /**
+     * 用高度把官方工作区列表藏起来：保留标题行（右键/齿轮/＋仍在），
+     * 把标题行之外的内容全部 display:none，这样左侧列里再也不会滚到官方会话。
+     */
+    function useCollapseOfficial(active) {
+      React.useEffect(() => {
+        if (!active) return undefined
+        const hidden = []
+        const run = () => {
+          const header = headerRow()
+          const root = header && header.parentElement
+          if (!root) return
+          Array.from(root.children).forEach((child) => {
+            if (child === header) {
+              child.querySelectorAll('[class*="sectionLabel"], [class*="searchSlot"]').forEach((node) => {
+                if (node.style.visibility !== 'hidden') {
+                  node.style.visibility = 'hidden'
+                  hidden.push(node)
+                }
+              })
+              return
+            }
+            if (child.style.display !== 'none') {
+              child.style.display = 'none'
+              hidden.push(child)
+            }
+          })
+        }
+        run()
+        const timer = window.setInterval(run, 500)
+        return () => {
+          window.clearInterval(timer)
+          hidden.forEach((node) => {
+            try {
+              node.style.display = ''
+              node.style.visibility = ''
+            } catch (err) {
+              /* ignore */
+            }
+          })
+        }
+      }, [active])
+    }
+
+    /* -------------------------------------------------------------- css */
+
+    const css =
+      '.sg2-headbar{display:flex;align-items:center;gap:2px;z-index:31;font-size:12px;color:inherit;background:transparent}' +
+      '.sg2-titlebar{display:flex;align-items:center;gap:1px;width:100%;height:26px}' +
+      '.sg2-title{font-size:12px;font-weight:600;opacity:.9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}' +
+      '.sg2-sp{flex:1 1 auto}' +
+      '.sg2-ib{width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:5px;background:transparent;color:inherit;cursor:pointer;opacity:.75;font-size:12px;padding:0}' +
+      '.sg2-ib:hover{background:color-mix(in srgb, currentColor 12%, transparent);opacity:1}' +
+      '.sg2-ib.sg2-primary{background:color-mix(in srgb, ' + ACCENT + ' 22%, transparent);opacity:1}' +
+      '.sg2-body2{display:flex;flex-direction:column;min-height:0;z-index:30;border-radius:8px;overflow:hidden;border:1px solid color-mix(in srgb, currentColor 14%, transparent);background:color-mix(in srgb, currentColor 4%, Canvas)}' +
+      '.sg2-tools{display:flex;align-items:center;gap:4px;padding:4px 6px}' +
+      '.sg2-search{padding:0 6px 4px}' +
+      '.sg2-search input{width:100%;height:24px;border-radius:5px;border:1px solid color-mix(in srgb, currentColor 20%, transparent);background:color-mix(in srgb, currentColor 5%, transparent);color:inherit;font-size:12px;padding:0 6px;outline:none;box-sizing:border-box}' +
+      '.sg2-search input:focus{border-color:' + ACCENT + '}' +
+      '.sg2-scroll{flex:1;min-height:0;overflow:auto;padding:2px 4px 6px}' +
+      '.sg2-row{display:flex;align-items:center;gap:6px;height:27px;padding:0 6px;border-radius:5px;cursor:pointer;font-size:12.5px;line-height:1;box-sizing:border-box;user-select:none}' +
+      '.sg2-row:hover{background:color-mix(in srgb, currentColor 9%, transparent)}' +
+      '.sg2-ghead{font-weight:600}' +
+      '.sg2-sess{cursor:pointer;margin-left:0 !important;padding-left:6px}' +
+      '.sg2-hidden{visibility:hidden}' +
+      '.sg2-caret{width:12px;flex:0 0 12px;opacity:.65;font-size:10px;display:inline-flex;justify-content:center}' +
+      '.sg2-dot{width:9px;height:9px;border-radius:3px;flex:0 0 auto;border:1px solid color-mix(in srgb, currentColor 16%, transparent)}' +
+      '.sg2-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}' +
+      '.sg2-count{font-size:10px;opacity:.45;flex:0 0 auto}' +
+      '.sg2-time{font-size:10px;opacity:.42;flex:0 0 auto}' +
+      '.sg2-more{opacity:0;font-size:13px;padding:0 4px;border-radius:4px;flex:0 0 auto}' +
+      '.sg2-row:hover .sg2-more{opacity:.6}' +
+      '.sg2-more:hover{background:color-mix(in srgb, currentColor 16%, transparent);opacity:1}' +
+      '.sg2-acts{display:flex;align-items:center;gap:2px;flex:0 0 auto}' +
+      '.sg2-mini{font-size:11px;opacity:.5;padding:0 4px;border-radius:4px;cursor:pointer;flex:0 0 auto}' +
+      '.sg2-mini:hover{background:color-mix(in srgb, currentColor 15%, transparent);opacity:1}' +
+      '.sg2-over{box-shadow:inset 0 0 0 1px ' + ACCENT + '}' +
+      '.sg2-sess.sg2-cur{border-color:rgba(224,164,74,.92);animation:sg2-pulse 1.8s ease-in-out infinite}' +
+      '@keyframes sg2-pulse{0%,100%{box-shadow:0 0 0 0 rgba(224,164,74,.5)}50%{box-shadow:0 0 0 2.5px rgba(224,164,74,.16)}}' +
+      '.sg2-sess.sg2-drag,.sg2-ghead.sg2-drag{opacity:.45}' +
+      '.sg2-row.sg2-before::before{content:"";position:absolute;z-index:9;left:6px;right:6px;top:-1px;height:3px;border-radius:2px;background:' + ACCENT + ';box-shadow:0 0 0 1px color-mix(in srgb, ' + ACCENT + ' 40%, transparent)}' +
+      '.sg2-row.sg2-after::after{content:"";position:absolute;z-index:9;left:6px;right:6px;bottom:-1px;height:3px;border-radius:2px;background:' + ACCENT + ';box-shadow:0 0 0 1px color-mix(in srgb, ' + ACCENT + ' 40%, transparent)}' +
+      '.sg2-sess{position:relative;border:1px solid transparent}' +
+      '.sg2-ghead{position:relative}' +
+      '.sg2-rename{flex:1;min-width:0;height:22px;border-radius:4px;border:1px solid ' + ACCENT + ';background:color-mix(in srgb, currentColor 6%, transparent);color:inherit;font-size:12px;padding:0 4px;outline:none}' +
+      '.sg2-pool{margin-top:4px;border-top:1px solid color-mix(in srgb, currentColor 10%, transparent);padding-top:2px}' +
+      '.sg2-pool.sg2-over{box-shadow:inset 0 0 0 1px ' + ACCENT + ';border-radius:6px}' +
+      '.sg2-pool-head{font-weight:600;opacity:.8}' +
+      '.sg2-foot{display:flex;align-items:center;gap:6px;padding:4px 8px;border-top:1px solid color-mix(in srgb, currentColor 10%, transparent);font-size:10px;opacity:.5;white-space:nowrap;overflow:hidden}' +
+      '.sg2-foot .sg2-grow{flex:1}' +
+      '.sg2-banner{margin:4px 8px;padding:5px 8px;border-radius:6px;font-size:11px;line-height:1.4;background:color-mix(in srgb, #e0a33a 18%, transparent);border:1px solid color-mix(in srgb, #e0a33a 40%, transparent)}' +
+      '.sg2-banner.is-err{background:color-mix(in srgb, #e2726e 18%, transparent);border-color:color-mix(in srgb, #e2726e 45%, transparent)}' +
+      '.sg2-menu{position:fixed;z-index:60;min-width:150px;padding:4px;border-radius:8px;font-size:12px;color:inherit;border:1px solid color-mix(in srgb, currentColor 18%, transparent);background:color-mix(in srgb, currentColor 8%, Canvas);backdrop-filter:blur(14px);box-shadow:0 10px 28px rgba(0,0,0,.28)}' +
+      '.sg2-menu-item{display:flex;align-items:center;gap:6px;height:27px;padding:0 8px;border-radius:5px;cursor:pointer;white-space:nowrap}' +
+      '.sg2-menu-item:hover{background:color-mix(in srgb, currentColor 12%, transparent)}' +
+      '.sg2-menu-item.sg2-danger{color:#e2726e}' +
+      '.sg2-menu-ico{width:14px;opacity:.7;text-align:center;flex:0 0 14px;font-size:11px}' +
+      '.sg2-menu-head{font-size:10px;opacity:.5;padding:4px 8px 2px}' +
+      '.sg2-sep{height:1px;margin:4px 6px;background:color-mix(in srgb, currentColor 12%, transparent)}' +
+      '.sg2-color-pop{min-width:186px;padding:8px}' +
+      '.sg2-color-row{display:flex;align-items:center;gap:8px;margin-bottom:6px}' +
+      '.sg2-color-input{width:38px;height:26px;padding:0;border:1px solid color-mix(in srgb, currentColor 22%, transparent);border-radius:5px;background:transparent;cursor:pointer}' +
+      '.sg2-color-swatches{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:4px}' +
+      '.sg2-swatch{width:16px;height:16px;border-radius:4px;cursor:pointer;border:1px solid color-mix(in srgb, currentColor 20%, transparent)}' +
+      '.sg2-swatch.sg2-on{outline:2px solid ' + ACCENT + ';outline-offset:1px}' +
+      '.sg2-page{display:flex;flex-direction:column;gap:10px;padding:16px;font-size:13px;line-height:1.6;height:100%;box-sizing:border-box;overflow:auto}' +
+      '.sg2-page-title{font-size:16px;font-weight:600}' +
+      '.sg2-page-desc{opacity:.7;max-width:760px}' +
+      '.sg2-page-actions{display:flex;gap:8px;flex-wrap:wrap}' +
+      '.sg2-page-btn{height:30px;padding:0 12px;border-radius:7px;border:1px solid color-mix(in srgb, currentColor 22%, transparent);background:transparent;color:inherit;font-size:12px;cursor:pointer}' +
+      '.sg2-page-btn.sg2-primary{background:' + ACCENT + ';border-color:' + ACCENT + ';color:#fff}' +
+      '.sg2-page-box{flex:1;min-height:260px;display:flex;flex-direction:column;border:1px solid color-mix(in srgb, currentColor 16%, transparent);border-radius:9px;overflow:hidden}'
+
+    /* -------------------------------------------------------- components */
+
+    function SessionRow({ session, onOpen, onUnassign, onMenu, color, currentId, onDropTo }) {
+      const [pos, setPos] = React.useState(null)
+      const [dragging, setDragging] = React.useState(false)
+      const isCurrent = currentId ? session.id === currentId : session.id === (lastOpenedId || '')
+
+      const clear = () => {
+        setPos(null)
+        setDragging(false)
+      }
+
+      const onDragStart = (e) => {
+        dragPayload = { kind: 'session', id: session.id }
+        setDragging(true)
+        try {
+          e.dataTransfer.setData(DRAG_TYPE, session.id)
+          e.dataTransfer.setData('text/plain', session.title || session.id)
+          e.dataTransfer.effectAllowed = 'move'
+        } catch (err) {
+          /* ignore */
+        }
+      }
+
+      const onDragOver = (e) => {
+        if (!isSessionDrag(e)) return
+        e.preventDefault()
+        e.stopPropagation()
+        try {
+          e.dataTransfer.dropEffect = 'move'
+        } catch (err) {
+          /* ignore */
+        }
+        const r = e.currentTarget.getBoundingClientRect()
+        setPos(e.clientY - r.top < r.height / 2 ? 'before' : 'after')
+      }
+
+      const st = statusOf(session.id)
+      const title = st ? st.label + ' · ' + (session.title || session.id) : session.title || session.id
+      return h(
+        'div',
+        {
+          className: 'sg2-row sg2-sess' + (isCurrent ? ' sg2-cur' : '') + (dragging ? ' sg2-drag' : '') + (pos === 'before' ? ' sg2-before' : pos === 'after' ? ' sg2-after' : ''),
+          draggable: true,
+          title: title,
+          style: color ? { background: tint(color, 0.1), boxShadow: 'inset 2px 0 0 ' + color } : undefined,
+          onClick: (e) => {
+            if (e) {
+              e.preventDefault()
+              e.stopPropagation()
+            }
+            if (onOpen) onOpen(session.id)
+          },
+          onContextMenu: (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            if (onMenu) onMenu(session.id, e)
+          },
+          onDragStart,
+          onDragOver,
+          onDragEnter: onDragOver,
+          onDragLeave: (e) => {
+            if (e && e.currentTarget && e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return
+            clear()
+          },
+          onDrop: (e) => {
+            if (!isSessionDrag(e)) return
+            e.preventDefault()
+            e.stopPropagation()
+            const at = pos || 'after'
+            clear()
+            const payload = dragPayload
+            dragPayload = null
+            const fromId = payload && payload.kind === 'session' ? payload.id : ''
+            if (!fromId || fromId === session.id) return
+            if (onDropTo) onDropTo(at, fromId)
+          },
+          onDragEnd: () => {
+            dragPayload = null
+            clear()
+          }
+        },
+        h('span', { className: 'sg2-caret sg2-hidden' }, '·'),
+        st ? h('span', { className: 'sg2-dot', title: st.label, style: { background: st.color, borderColor: st.color } }) : null,
+        h('span', { className: 'sg2-name' }, text(session.title || session.id, 80)),
+        isCurrent ? h('span', { className: 'sg2-mini', title: '当前打开的会话' }, '•') : null,
+        h('span', { className: 'sg2-time' }, relTime(session.updatedAt)),
+        onUnassign
+          ? h('span', {
+              className: 'sg2-mini',
+              title: '移出分组',
+              onClick: (e) => {
+                e.stopPropagation()
+                onUnassign(session.id)
+              }
+            }, '✕')
+          : null
+      )
+    }
+
+    function GroupRow({ group, depth, tree, sessionsOf, config, actions, openSession, currentId, onMenu, onSessionMenu, editReq }) {
+      const [editing, setEditing] = React.useState(false)
+      const [draft, setDraft] = React.useState(group.name)
+      const [over, setOver] = React.useState(false)
+      const [pos, setPos] = React.useState('')
+      const [dragging, setDragging] = React.useState(false)
+
+      React.useEffect(() => {
+        if (editReq && editReq.id === group.id && editReq.n) {
+          setDraft(group.name)
+          setEditing(true)
+        }
+      }, [editReq && editReq.n, group.id])
+
+      const commit = () => {
+        setEditing(false)
+        actions.rename(group.id, draft)
+      }
+
+      const kids = tree.get(group.id) || []
+      const sessions = sessionsOf(group.id)
+      const closed = config.groups.filter((g) => g.id === group.id)[0]
+      const on = closed ? !closed.collapsed : true
+
+      // 拖分组经过组头时按上/中/下三档判定落点：上=插到它前面（同级），下=插到它后面（同级），中=成为它的子组。
+      const dropPos = (e) => {
+        const r = e.currentTarget.getBoundingClientRect()
+        const y = (e.clientY - r.top) / Math.max(1, r.height)
+        return y < 0.3 ? 'before' : y > 0.7 ? 'after' : 'child'
+      }
+
+      return h(
+        'div',
+        { className: 'sg2-gwrap' },
+        h(
+          'div',
+          {
+            className:
+              'sg2-row sg2-ghead' +
+              (over ? ' sg2-over' : '') +
+              (dragging ? ' sg2-drag' : '') +
+              (pos === 'before' ? ' sg2-before' : pos === 'after' ? ' sg2-after' : ''),
+            draggable: !editing,
+            style: Object.assign(
+              { marginLeft: depth * 12 + 'px' },
+              group.color ? { background: tint(group.color, 0.16) } : null
+            ),
+            title: group.name,
+            onClick: (e) => {
+              if (e && (e.detail > 1 || (e.target && e.target.closest && e.target.closest('button,input,textarea')))) return
+              actions.toggle(group.id)
+            },
+            onContextMenu: (e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              if (onMenu) onMenu(group.id, e)
+            },
+            onDragStart: (e) => {
+              if (editing) {
+                e.preventDefault()
+                return
+              }
+              e.stopPropagation()
+              dragPayload = { kind: 'group', id: group.id }
+              setDragging(true)
+              try {
+                e.dataTransfer.effectAllowed = 'move'
+                e.dataTransfer.setData(DRAG_TYPE_GROUP, group.id)
+                e.dataTransfer.setData('text/plain', group.name)
+              } catch {}
+            },
+            onDragEnd: () => {
+              setDragging(false)
+              setOver(false)
+              setPos('')
+              dragPayload = null
+            },
+            onDragOver: (e) => {
+              const g = isGroupDrag(e)
+              if (!g && !isSessionDrag(e)) return
+              e.preventDefault()
+              e.stopPropagation()
+              e.dataTransfer.dropEffect = 'move'
+              if (g) {
+                const p = dropPos(e)
+                setPos(p)
+                setOver(p === 'child')
+              } else {
+                setPos('')
+                setOver(true)
+              }
+            },
+            onDragLeave: (e) => {
+              if (e.currentTarget && e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return
+              setOver(false)
+              setPos('')
+            },
+            onDrop: (e) => {
+              const g = isGroupDrag(e)
+              const s = isSessionDrag(e)
+              const p = g ? dropPos(e) : ''
+              setOver(false)
+              setPos('')
+              if (!g && !s) return
+              e.preventDefault()
+              e.stopPropagation()
+              const payload = dragPayload
+              dragPayload = null
+              if (g && payload && payload.kind === 'group') {
+                actions.moveGroup(payload.id, group.id, p)
+                return
+              }
+              if (s && payload && payload.kind === 'session') {
+                actions.moveSession(payload.id, group.id, null, 'after')
+              }
+            }
+          },
+          h('span', { className: 'sg2-caret' }, on ? '▾' : '▸'),
+          editing
+            ? h('input', {
+                className: 'sg2-rename',
+                value: draft,
+                autoFocus: true,
+                onChange: (e) => setDraft(e.target.value),
+                onClick: (e) => e.stopPropagation(),
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter') commit()
+                  if (e.key === 'Escape') {
+                    setEditing(false)
+                    setDraft(group.name)
+                  }
+                },
+                onBlur: commit
+              })
+            : h(
+                'span',
+                {
+                  className: 'sg2-name',
+                  onDoubleClick: (e) => {
+                    e.stopPropagation()
+                    setDraft(group.name)
+                    setEditing(true)
+                  }
+                },
+                text(group.name, 60)
+              ),
+          h('span', { className: 'sg2-count' }, String(sessions.length)),
+          h('span', {
+            className: 'sg2-more',
+            title: '更多操作（右键同款菜单）',
+            onClick: (e) => {
+              e.stopPropagation()
+              if (onMenu) onMenu(group.id, e)
+            }
+          }, '⋯')
+        ),
+        on
+          ? sessions.map((s) =>
+              h(SessionRow, {
+                key: s.id,
+                session: s,
+                color: config.sessionColors[s.id],
+                currentId,
+                onDropTo: (pos, fromId) => actions.moveSession(fromId || s.id, group.id, s.id, pos),
+                onOpen: openSession,
+                onUnassign: actions.unassign,
+                onMenu: onSessionMenu
+              })
+            )
+          : null,
+        on
+          ? kids.map((g) =>
+              h(GroupRow, {
+                key: g.id,
+                group: g,
+                depth: depth + 1,
+                tree,
+                sessionsOf,
+                config,
+                actions,
+                openSession,
+                currentId,
+                onMenu,
+                onSessionMenu,
+                editReq
+              })
+            )
+          : null
+      )
+    }
+
+    function MenuItems({ items, x, y, onClose, width }) {
+      const ref = React.useRef(null)
+      const size = useWindowSize()
+      const [pos, setPos] = React.useState(() => ({ left: x, top: y }))
+
+      React.useLayoutEffect(() => {
+        const el = ref.current
+        if (!el) return
+        const r = el.getBoundingClientRect()
+        const w = width || 160
+        const left = clamp(x, 6, Math.max(6, size.w - Math.max(w, r.width) - 8))
+        const top = clamp(y, 6, Math.max(6, size.h - r.height - 8))
+        setPos({ left, top })
+      }, [x, y, width, size.w, size.h])
+
+      React.useEffect(() => {
+        const down = (ev) => {
+          if (ref.current && !ref.current.contains(ev.target)) onClose()
+        }
+        const key = (ev) => {
+          if (ev.key === 'Escape') onClose()
+        }
+        document.addEventListener('mousedown', down, true)
+        document.addEventListener('keydown', key)
+        return () => {
+          document.removeEventListener('mousedown', down, true)
+          document.removeEventListener('keydown', key)
+        }
+      }, [onClose])
+
+      return h(
+        'div',
+        { ref, className: 'sg2-menu', style: { left: pos.left + 'px', top: pos.top + 'px' }, onClick: (e) => e.stopPropagation() },
+        items.map((item, i) => {
+          if (!item) return null
+          if (item.sep) return h('div', { key: 'sep' + i, className: 'sg2-sep' })
+          if (item.header) return h('div', { key: 'h' + i, className: 'sg2-menu-head' }, item.header)
+          return h(
+            'div',
+            {
+              key: 'i' + i,
+              className: 'sg2-menu-item' + (item.danger ? ' sg2-danger' : ''),
+              title: item.title || item.label,
+              onClick: () => {
+                onClose()
+                if (item.run) item.run()
+              }
+            },
+            h('span', { className: 'sg2-menu-ico' }, item.icon || ''),
+            h('span', { className: 'sg2-menu-label' }, item.label)
+          )
+        })
+      )
+    }
+
+    function ColorPop({ x, y, value, onPick, onClose }) {
+      const ref = React.useRef(null)
+      React.useEffect(() => {
+        const down = (ev) => {
+          if (ref.current && !ref.current.contains(ev.target)) onClose()
+        }
+        document.addEventListener('mousedown', down, true)
+        return () => document.removeEventListener('mousedown', down, true)
+      }, [onClose])
+      return h(
+        'div',
+        {
+          ref,
+          className: 'sg2-menu sg2-color-pop',
+          style: { left: clamp(x, 6, Math.max(6, (window.innerWidth || 1200) - 206)) + 'px', top: clamp(y, 6, Math.max(6, (window.innerHeight || 800) - 150)) + 'px' }
+        },
+        h(
+          'div',
+          { className: 'sg2-color-row' },
+          h('input', { type: 'color', className: 'sg2-color-input', value: hexColor(value) || '#4f6ef7', onChange: (e) => onPick(e.target.value) }),
+          h('span', { className: 'sg2-menu-label' }, '调色盘')
+        ),
+        h(
+          'div',
+          { className: 'sg2-color-swatches' },
+          SWATCHES.map((c) =>
+            h('span', {
+              key: c,
+              className: 'sg2-swatch' + (hexColor(value) === c ? ' sg2-on' : ''),
+              style: { background: c },
+              title: c,
+              onClick: () => onPick(c)
+            })
+          )
+        ),
+        h('div', { className: 'sg2-menu-item', onClick: () => onPick('') }, '清除颜色')
+      )
+    }
+
+    /* ------------------------------------------------------------ tree */
+
+    function TreeView({ compact, geo }) {
+      const config = useStore()
+      const [data, setData] = React.useState(null)
+      const [loading, setLoading] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [query, setQuery] = React.useState('')
+      const [menu, setMenu] = React.useState(null)
+      const [colorPop, setColorPop] = React.useState(null)
+
+      const [editReq, setEditReq] = React.useState({ id: null, n: 0 })
+      const [poolOver, setPoolOver] = React.useState(false)
+      const [archOver, setArchOver] = React.useState(false)
+      const [lastOpen, setLastOpen] = React.useState(lastOpenedId)
+      const [, bumpLive] = React.useState(0)
+      const searchRef = React.useRef(null)
+
+      const loaded = React.useRef(false)
+
+      const load = React.useCallback((force) => {
+        setLoading(true)
+        const url = API + '/sessions' + (force ? '?force=1' : '')
+        fetch(url, { credentials: 'same-origin' })
+          .then((res) => res.json())
+          .then((json) => {
+            if (!json || json.ok !== true) throw new Error((json && json.error) || '清单接口返回异常')
+            setData(json)
+            setError(json.warning || '')
+          })
+          .catch((err) => setError(String((err && err.message) || err)))
+          .finally(() => setLoading(false))
+      }, [])
+
+      React.useEffect(() => {
+        if (loaded.current) return
+        loaded.current = true
+        load(false)
+      }, [load])
+
+      React.useEffect(() => {
+        const tick = () => {
+          fetchLiveStatus()
+        }
+        tick()
+        const timer = window.setInterval(tick, 8000)
+        const fn = () => bumpLive((n) => n + 1)
+        liveListeners.add(fn)
+        return () => {
+          window.clearInterval(timer)
+          liveListeners.delete(fn)
+        }
+      }, [])
+
+      React.useEffect(() => {
+        if (config.searchOpen && searchRef.current) {
+          try {
+            searchRef.current.focus()
+          } catch (err) {
+            /* ignore */
+          }
+        }
+      }, [config.searchOpen])
+
+      const sessions = (data && data.sessions) || []
+      const byId = React.useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions])
+      const live = React.useMemo(() => sessions.filter((s) => !s.archived), [sessions])
+      const archived = React.useMemo(
+        () =>
+          sessions
+            .filter((s) => s.archived)
+            .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
+        [sessions]
+      )
+      const counts = (data && data.counts) || { sessions: sessions.length }
+
+      const patch = React.useCallback((fn) => {
+        const next = normalizeConfig(readStore())
+        fn(next)
+        writeStore(next)
+      }, [])
+
+      const groupOf = React.useCallback(
+        (sid) => {
+          for (let i = 0; i < config.groups.length; i += 1) if (config.groups[i].sessionIds.indexOf(sid) >= 0) return config.groups[i]
+          return null
+        },
+        [config]
+      )
+
+      const sessionsOf = React.useCallback(
+        (gid) => {
+          const g = config.groups.filter((x) => x.id === gid)[0]
+          if (!g) return []
+          return g.sessionIds.map((sid) => byId.get(sid)).filter(Boolean)
+        },
+        [config, byId]
+      )
+
+      const groupTree = React.useMemo(() => {
+        const map = new Map()
+        config.groups.forEach((g) => {
+          const key = g.parentId || ''
+          if (!map.has(key)) map.set(key, [])
+          map.get(key).push(g)
+        })
+        map.forEach((arr) => arr.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name)))
+        return map
+      }, [config])
+
+      const poolSessions = React.useMemo(() => {
+        // 「未分组」必须是派生结果：所有还活着的会话里，没有被任何分组收走的都算。
+        // 以前直接用持久化的 config.pool，那是一份快照，新开的会话永远进不来（只会显示旧的几条）。
+        const grouped = new Set()
+        config.groups.forEach((g) => g.sessionIds.forEach((sid) => grouped.add(sid)))
+        const rest = live.filter((s) => !grouped.has(s.id))
+        // 持久化的 pool 只当作「手动排序提示」：在里面的按原顺序，其余按最近更新排。
+        const rank = new Map()
+        config.pool.forEach((sid, i) => rank.set(sid, i))
+        return rest.sort((a, b) => {
+          const ra = rank.has(a.id) ? rank.get(a.id) : 1e9
+          const rb = rank.has(b.id) ? rank.get(b.id) : 1e9
+          if (ra !== rb) return ra - rb
+          return (b.updatedAt || 0) - (a.updatedAt || 0)
+        })
+      }, [config, live, byId])
+
+      const hits = React.useMemo(() => {
+        const q = query.trim().toLowerCase()
+        if (!q) return []
+        const result = []
+        for (let i = 0; i < sessions.length; i += 1) {
+          const s = sessions[i]
+          const g = groupOf(s.id)
+          const hay = (String(s.title || '') + ' ' + String((g && g.name) || '')).toLowerCase()
+          if (hay.indexOf(q) >= 0) result.push(s)
+        }
+        return result.slice(0, 80)
+      }, [query, sessions, groupOf])
+
+      const open = React.useCallback(
+        (sid) => {
+          if (!sid) return false
+          const ok = openSessionById(sid)
+          if (!ok) setError('打开会话失败：拿不到 uiWorkspace 服务，请直接在左侧栏点击该会话。')
+          else {
+            setError('')
+            setLastOpen(sid)
+          }
+          return ok
+        },
+        []
+      )
+
+      const act = async (sid, op) => {
+        const s = byId.get(sid)
+        if (!s) return
+        if (op === 'open') return open(sid)
+        if (op === 'copy') {
+          const ok = await copyText(sid)
+          if (!ok) setError('复制 Session ID 失败。')
+          else {
+            setError('')
+            setLastOpen(sid)
+          }
+          return
+        }
+        if (op === 'archive' || op === 'unarchive' || op === 'pin' || op === 'unpin') {
+          const ws = service()
+          const fn = ws && ws[op + 'Session']
+          if (typeof fn !== 'function') {
+            setError('当前 DSH 版本不支持该操作：' + op)
+            return
+          }
+          try {
+            await fn.call(ws, sid)
+            setError('')
+            window.setTimeout(() => load(true), 600)
+          } catch (err) {
+            setError('操作失败：' + String((err && err.message) || err))
+          }
+        }
+      }
+
+      const actions = {
+        create(parentId) {
+          const id = uid()
+          patch((c) => {
+            const order = c.groups.length ? Math.max.apply(null, c.groups.map((g) => g.order)) + 1 : 0
+            c.groups.push({ id, name: '新建分组', parentId: parentId || null, order, collapsed: false, sessionIds: [], color: '' })
+          })
+          pendingEditId = id
+          setEditReq((prev) => ({ id, n: prev.n + 1 }))
+        },
+        rename(gid, name) {
+          const value = String(name || '').trim()
+          if (!value) return
+          patch((c) => {
+            const g = c.groups.filter((x) => x.id === gid)[0]
+            if (g) g.name = value.slice(0, 60)
+          })
+        },
+        remove(gid) {
+          patch((c) => {
+            const doomed = new Set([gid])
+            let grew = true
+            while (grew) {
+              grew = false
+              c.groups.forEach((g) => {
+                if (g.parentId && doomed.has(g.parentId) && !doomed.has(g.id)) {
+                  doomed.add(g.id)
+                  grew = true
+                }
+              })
+            }
+            const freed = []
+            c.groups = c.groups.filter((g) => {
+              if (!doomed.has(g.id)) return true
+              freed.push.apply(freed, g.sessionIds)
+              return false
+            })
+            c.pool = freed.concat(c.pool)
+          })
+        },
+        toggle(gid) {
+          patch((c) => {
+            const g = c.groups.filter((x) => x.id === gid)[0]
+            if (g) g.collapsed = !g.collapsed
+          })
+        },
+        requestEdit(gid) {
+          setEditReq((prev) => ({ id: gid, n: prev.n + 1 }))
+        },
+        moveSession(sid, gid, targetSid, pos) {
+          patch((c) => {
+            c.groups.forEach((g) => {
+              const at = g.sessionIds.indexOf(sid)
+              if (at >= 0) g.sessionIds.splice(at, 1)
+            })
+            const poolAt = c.pool.indexOf(sid)
+            if (poolAt >= 0) c.pool.splice(poolAt, 1)
+            if (!gid) {
+              const targetAt = targetSid ? c.pool.indexOf(targetSid) : -1
+              c.pool.splice(targetAt >= 0 ? (pos === 'after' ? targetAt + 1 : targetAt) : 0, 0, sid)
+              return
+            }
+            const g = c.groups.filter((x) => x.id === gid)[0]
+            if (!g) return
+            const targetAt = targetSid ? g.sessionIds.indexOf(targetSid) : -1
+            if (targetAt >= 0) g.sessionIds.splice(pos === 'after' ? targetAt + 1 : targetAt, 0, sid)
+            else g.sessionIds.push(sid)
+          })
+        },
+        // 拖动分组：pos='before'/'after' 表示变成目标分组的同级（插它前/后）；
+        // pos='child' 表示成为目标的子分组；targetGid=null 表示移到顶层末尾。
+        // 仍然只改 localStorage，不触碰磁盘目录。
+        moveGroup(gid, targetGid, pos) {
+          patch((c) => {
+            const g = c.groups.filter((x) => x.id === gid)[0]
+            if (!g) return
+            if (targetGid && targetGid === gid) return
+            const target = targetGid ? c.groups.filter((x) => x.id === targetGid)[0] : null
+            if (targetGid && !target) return
+
+            // 防环：目标不能是 gid 自己或它的任一后代
+            if (target) {
+              let cur = target
+              const seen = new Set()
+              while (cur) {
+                if (cur.id === gid) return
+                if (!cur.parentId || seen.has(cur.parentId)) break
+                seen.add(cur.parentId)
+                cur = c.groups.filter((x) => x.id === cur.parentId)[0]
+              }
+            }
+
+            if (!target || pos === 'child') {
+              g.parentId = target ? target.id : null
+              const siblings = c.groups.filter(
+                (x) => x.id !== g.id && (x.parentId || null) === (g.parentId || null)
+              )
+              g.order = siblings.reduce((m, x) => Math.max(m, Number(x.order) || 0), -1) + 1
+              return
+            }
+
+            g.parentId = target.parentId || null
+            const siblings = c.groups
+              .filter((x) => x.id !== g.id && (x.parentId || null) === (g.parentId || null))
+              .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0))
+            const at = siblings.findIndex((x) => x.id === target.id)
+            const insertAt = at < 0 ? siblings.length : pos === 'after' ? at + 1 : at
+            siblings.splice(insertAt, 0, g)
+            siblings.forEach((x, i) => {
+              x.order = i
+            })
+          })
+        },
+        unassign(sid) {
+          patch((c) => {
+            c.groups.forEach((g) => {
+              const at = g.sessionIds.indexOf(sid)
+              if (at >= 0) g.sessionIds.splice(at, 1)
+            })
+            if (c.pool.indexOf(sid) < 0) c.pool.unshift(sid)
+          })
+        },
+        paint(kind, id, color) {
+          patch((c) => {
+            if (kind === 'group') {
+              const g = c.groups.filter((x) => x.id === id)[0]
+              if (g) g.color = hexColor(color)
+              return
+            }
+            if (color) c.sessionColors[id] = hexColor(color)
+            else delete c.sessionColors[id]
+          })
+        }
+      }
+
+      const openMenu = React.useCallback((sid, e) => {
+        const s = byId.get(sid)
+        if (!s) return false
+        const g = groupOf(sid)
+        const items = [
+          { icon: '↗', label: '打开会话', run: () => open(sid) },
+          null,
+          { icon: '★', label: s.pinned ? '取消置顶' : '置顶会话', run: () => act(sid, s.pinned ? 'unpin' : 'pin') },
+          s.archived
+            ? { icon: '↩', label: '取消归档', run: () => act(sid, 'unarchive') }
+            : { icon: '▣', label: '归档会话', run: () => act(sid, 'archive') },
+          { icon: '⧉', label: '复制 Session ID', run: () => act(sid, 'copy') },
+          g ? { icon: '↩', label: '移出分组', run: () => actions.unassign(sid) } : null,
+          { sep: true },
+          { icon: '◐', label: '填充色…', run: () => setColorPop({ kind: 'session', id: sid, x: e.clientX || 40, y: e.clientY || 40 }) }
+        ]
+        setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
+        return false
+      }, [byId, groupOf, open])
+
+      const openGroupMenu = React.useCallback((gid, e) => {
+        const g0 = config.groups.filter((g) => g.id === gid)[0] || {}
+        const items = [
+          { icon: '＋', label: '新建子分组', run: () => actions.create(gid) },
+          { icon: '✎', label: '重命名', run: () => actions.requestEdit(gid) },
+          { icon: '▤', label: '复制此分组名', run: () => copyText((config.groups.filter((g) => g.id === gid)[0] || {}).name || '') },
+          g0.parentId ? { icon: '⇧', label: '移到顶层', run: () => actions.moveGroup(gid, null, 'root') } : null,
+          { icon: '◐', label: '填充色…', run: () => setColorPop({ kind: 'group', id: gid, x: e.clientX || 40, y: e.clientY || 40 }) },
+          { sep: true },
+          { icon: '✕', label: '删除分组', danger: true, run: () => actions.remove(gid) }
+        ].filter(Boolean)
+        setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
+        return false
+      }, [config, actions])
+
+      const head = h(
+        'div',
+        { className: 'sg2-titlebar' },
+        h('span', { className: 'sg2-title', title: '自定义分组（只存本地，不动磁盘）' }, '自定义分组'),
+        h('span', { className: 'sg2-sp' }),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'sg2-ib' + (config.searchOpen ? ' sg2-primary' : ''),
+            title: '搜索会话标题',
+            onClick: () => patch((c) => {
+              c.searchOpen = !c.searchOpen
+            })
+          },
+          '🔍'
+        ),
+        h('button', { type: 'button', className: 'sg2-ib', title: loading ? '正在刷新…' : '刷新会话清单', onClick: () => load(true) }, '⟳'),
+        h('button', { type: 'button', className: 'sg2-ib', title: '新建顶层分组', onClick: () => actions.create(null) }, '＋'),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'sg2-ib',
+            title: '更多',
+            onClick: (e) => {
+              const r = e.currentTarget.getBoundingClientRect()
+              setMenu({
+                x: r.left,
+                y: r.bottom + 4,
+                items: [
+                  { icon: '↩', label: '恢复官方工作区列表', run: () => patch((c) => { c.mode = 'official' }) },
+                  { sep: true },
+                  { icon: '⟳', label: '重新读取会话清单', run: () => load(true) }
+                ]
+              })
+            }
+          },
+          '⋯'
+        )
+      )
+
+      const body = h(
+        React.Fragment,
+        null,
+        config.searchOpen
+          ? h(
+              'div',
+              { className: 'sg2-search' },
+              h('input', {
+                ref: searchRef,
+                value: query,
+                placeholder: '搜索会话标题 / 分组名',
+                onChange: (e) => setQuery(e.target.value),
+                onKeyDown: (e) => {
+                  if (e.key === 'Escape') {
+                    setQuery('')
+                    patch((c) => {
+                      c.searchOpen = false
+                    })
+                  }
+                }
+              })
+            )
+          : null,
+        error ? h('div', { className: 'sg2-banner is-err' }, error) : null,
+        data && data.counts && typeof data.counts.sessions !== 'number'
+          ? h('div', { className: 'sg2-banner' }, '会话清单格式异常：counts.sessions 缺失')
+          : null,
+        h(
+          'div',
+          { className: 'sg2-scroll', onClick: () => menu && setMenu(null) },
+          query
+            ? hits.map((s) =>
+                h(SessionRow, {
+                  key: 'h:' + s.id,
+                  session: s,
+                  color: config.sessionColors[s.id],
+                  currentId: lastOpen,
+                  onOpen: open,
+                  onMenu: openMenu
+                })
+              )
+            : (groupTree.get('') || []).map((g) =>
+                h(GroupRow, {
+                  key: g.id,
+                  group: g,
+                  depth: 0,
+                  tree: groupTree,
+                  sessionsOf,
+                  config,
+                  actions,
+                  openSession: open,
+                  currentId: lastOpen,
+                  onMenu: openGroupMenu,
+                  onSessionMenu: openMenu,
+                  editReq
+                })
+              ),
+          !query && (groupTree.get('') || []).length === 0
+            ? h('div', { className: 'sg2-row sg2-pool-head', style: { opacity: 0.45, cursor: 'default' } }, '还没有分组 · 点右上角 ＋ 新建，把下面「未分组」里的会话拖进来')
+            : null,
+          !query
+            ? h(
+                'div',
+                {
+                  className: 'sg2-pool' + (poolOver ? ' sg2-over' : ''),
+                  onDragOver: (e) => {
+                    if (!isSessionDrag(e) && !isGroupDrag(e)) return
+                    e.preventDefault()
+                    setPoolOver(true)
+                  },
+                  onDragLeave: (e) => {
+                    if (e.currentTarget && e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return
+                    setPoolOver(false)
+                  },
+                  onDrop: (e) => {
+                    setPoolOver(false)
+                    if (!isSessionDrag(e) && !isGroupDrag(e)) return
+                    e.preventDefault()
+                    const payload = dragPayload
+                    dragPayload = null
+                    if (!payload) return
+                    if (payload.kind === 'group') actions.moveGroup(payload.id, null, 'root')
+                    else actions.unassign(payload.id)
+                  }
+                },
+                h(
+                  'div',
+                  { className: 'sg2-row sg2-pool-head', onClick: () => patch((c) => {
+                    c.poolOpen = !c.poolOpen
+                  }) },
+                  h('span', { className: 'sg2-caret' }, config.poolOpen ? '▾' : '▸'),
+                  h('span', { className: 'sg2-name' }, '未分组'),
+                  h('span', { className: 'sg2-count' }, String(poolSessions.length))
+                ),
+                config.poolOpen
+                  ? poolSessions.map((s) =>
+                      h(SessionRow, {
+                        key: 'p:' + s.id,
+                        session: s,
+                        color: config.sessionColors[s.id],
+                        currentId: lastOpen,
+                        onDropTo: (pos, fromId) => actions.moveSession(fromId || s.id, null, s.id, pos),
+                        onOpen: open,
+                        onMenu: openMenu,
+                        onUnassign: null
+                      })
+                    )
+                  : null
+              )
+            : null,
+          !query
+            ? h(
+                'div',
+                { className: 'sg2-pool' },
+                h(
+                  'div',
+                  { className: 'sg2-row sg2-pool-head', onClick: () => patch((c) => {
+                    c.archivedOpen = !c.archivedOpen
+                  }) },
+                  h('span', { className: 'sg2-caret' }, config.archivedOpen ? '▾' : '▸'),
+                  h('span', { className: 'sg2-name' }, '已归档'),
+                  h('span', { className: 'sg2-count' }, String(archived.length))
+                ),
+                config.archivedOpen && !archived.length ? h('div', { className: 'sg2-row', style: { opacity: 0.4, cursor: 'default' } }, '暂无已归档会话') : null,
+                config.archivedOpen
+                  ? archived.map((s) =>
+                      h(SessionRow, {
+                        key: 'a:' + s.id,
+                        session: s,
+                        color: config.sessionColors[s.id],
+                        currentId: lastOpen,
+                        locked: true,
+                        onOpen: open,
+                        onMenu: openMenu
+                      })
+                    )
+                  : null
+              )
+            : null
+        ),
+        h(
+          'div',
+          { className: 'sg2-foot' },
+          h('span', null, live.length + ' 个会话 · 归档 ' + archived.length),
+          h('span', { className: 'sg2-grow' }),
+          h(
+            'span',
+            { title: lastOpen ? '上次打开：' + lastOpen : '' },
+            lastOpen && byId.get(lastOpen) ? '已打开 · ' + text(byId.get(lastOpen).title || '', 20) : config.groups.length + ' 个分组'
+          )
+        )
+      )
+
+      if (compact && geo) {
+        const box = geo.box
+        const header = geo.header
+        const headLeft = (header ? header.left : box.left) + 6
+        const headRight = Math.max(8, window.innerWidth - (header ? header.right : box.right) + 70)
+        const bodyTop = (header ? header.top + header.height : box.top + 36) + 2
+        // 侧栏本身贴到窗口底部，官方的工作区区域高度常常只有内容高（被我们折叠后更矮），
+        // 所以面板高度不能只取 box.bottom，否则只能露出三四行。这里以侧栏滚动区底部为准。
+        const bottomLimit = panelBottomLimit(box.bottom)
+        const bodyHeight = Math.max(180, bottomLimit - bodyTop - 2)
+        return h(
+          React.Fragment,
+          null,
+          h('div', { className: 'sg2-headbar', style: { position: 'fixed', left: headLeft + 'px', right: Math.max(6, headRight) + 'px', top: (header ? header.top + Math.max(0, (header.height - 26) / 2) : box.top + 5) + 'px' } }, head),
+          h(
+            'div',
+            { className: 'sg2-body2', style: { position: 'fixed', left: box.left + 'px', top: bodyTop + 'px', width: Math.max(160, box.width) + 'px', height: bodyHeight + 'px' } },
+            body
+          ),
+          menu ? h(MenuItems, { items: menu.items, x: menu.x, y: menu.y, onClose: () => setMenu(null) }) : null,
+          colorPop
+            ? h(ColorPop, {
+                x: colorPop.x,
+                y: colorPop.y,
+                value: colorPop.kind === 'group' ? (config.groups.filter((g) => g.id === colorPop.id)[0] || {}).color : config.sessionColors[colorPop.id],
+                onPick: (color) => {
+                  actions.paint(colorPop.kind, colorPop.id, color)
+                  if (!color) setColorPop(null)
+                },
+                onClose: () => setColorPop(null)
+              })
+            : null
+        )
+      }
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%' } },
+        h('div', { className: 'sg2-headbar', style: { padding: '0 4px' } }, head),
+        h('div', { className: 'sg2-body2', style: { flex: 1, minHeight: 0 } }, body),
+        menu ? h(MenuItems, { items: menu.items, x: menu.x, y: menu.y, onClose: () => setMenu(null) }) : null,
+        colorPop
+          ? h(ColorPop, {
+              x: colorPop.x,
+              y: colorPop.y,
+              value: colorPop.kind === 'group' ? (config.groups.filter((g) => g.id === colorPop.id)[0] || {}).color : config.sessionColors[colorPop.id],
+              onPick: (color) => {
+                actions.paint(colorPop.kind, colorPop.id, color)
+                if (!color) setColorPop(null)
+              },
+              onClose: () => setColorPop(null)
+            })
+          : null
+      )
+    }
+
+    /* --------------------------------------------------------- overlay */
+
+    function LeftOverlay() {
+      const config = useStore()
+      const open = config.mode === 'custom'
+      const region = useRegion(open)
+      const header = useHeader(open)
+      const size = useWindowSize()
+      useCollapseOfficial(open)
+
+      const now = Date.now()
+      if (region.area) {
+        lastBoxCache = region.area
+        lastCacheAt = now
+      }
+      if (header) lastHeaderCache = header
+
+      const fresh = now - lastCacheAt < 2000
+      const box = region.area || (fresh ? lastBoxCache : null)
+      const head = header || lastHeaderCache
+
+      if (!open) return null
+      if (!box || box.width < 120) return null
+
+      const pal = region.pal || { bg: 'transparent', fg: '' }
+      const style = { color: pal.fg || undefined }
+      return h('div', { className: 'sg2-root', style: style, 'data-sg-width': size.w }, h(TreeView, { compact: true, geo: { box, header: head } }))
+    }
+
+    function Page() {
+      const config = useStore()
+      const [busy, setBusy] = React.useState(false)
+      const setMode = (mode) => {
+        writeStore(Object.assign(normalizeConfig(readStore()), { mode }))
+      }
+      return h(
+        'div',
+        { className: 'sg2-page' },
+        h('div', { className: 'sg2-page-title' }, '自定义分组'),
+        h(
+          'div',
+          { className: 'sg2-page-desc' },
+          '把会话按自己的逻辑分组（可以多层嵌套、可以拖动排序、可以填色）。这个分组只存在浏览器本地，不会新建、重命名或移动任何磁盘目录，也不影响官方工作区列表。'
+        ),
+        h(
+          'div',
+          { className: 'sg2-page-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'sg2-page-btn' + (config.mode === 'custom' ? ' sg2-primary' : ''),
+              onClick: () => setMode('custom')
+            },
+            '在左侧栏显示分组'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'sg2-page-btn' + (config.mode === 'official' ? ' sg2-primary' : ''),
+              onClick: () => setMode('official')
+            },
+            '恢复官方工作区列表'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'sg2-page-btn',
+              onClick: () => {
+                setBusy(true)
+                window.setTimeout(() => setBusy(false), 600)
+                loadAll()
+              }
+            },
+            busy ? '已刷新' : '刷新会话清单'
+          )
+        ),
+        h('div', { className: 'sg2-page-box' }, h(TreeView, { compact: false }))
+      )
+    }
+
+    function loadAll() {
+      try {
+        window.dispatchEvent(new CustomEvent('dsh-session-groups-refresh'))
+      } catch (err) {
+        console.warn('[session-groups] refresh failed', err)
+      }
+    }
+
+    function SidebarIcon() {
+      return h(
+        'svg',
+        { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+        h('path', { d: 'M2 4.5h5.2l1.1 1.6H14v6.4H2z', stroke: 'currentColor', strokeWidth: 1.2, strokeLinejoin: 'round' }),
+        h('path', { d: 'M5.2 8.4h5.6', stroke: 'currentColor', strokeWidth: 1.1, strokeLinecap: 'round' })
+      )
+    }
+
+    class Boundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { error: null }
+      }
+
+      static getDerivedStateFromError(error) {
+        return { error }
+      }
+
+      componentDidCatch(error, info) {
+        console.error('[session-groups]', error, info)
+      }
+
+      render() {
+        if (this.state.error) {
+          return h('div', { className: 'sg2-banner is-err' }, '会话分组面板出错了：' + String((this.state.error && this.state.error.message) || this.state.error))
+        }
+        return this.props.children
+      }
+    }
+
+    function SafeOverlay() {
+      return h(Boundary, null, h(LeftOverlay))
+    }
+
+    function SafePage() {
+      return h(Boundary, null, h(Page))
+    }
+
+    /* ------------------------------------------------------------ apply */
+
+    function apply(ctx) {
+      serviceCtx = ctx
+      try {
+        const style = document.createElement('style')
+        style.id = 'sg2-style'
+        style.textContent = css
+        document.head.appendChild(style)
+      } catch (err) {
+        console.warn('[session-groups] style inject failed', err)
+      }
+
+      ctx.slots.inject('shell.overlay', function* () {
+        yield ctx.slots.register({ name: 'shell.overlay', id: 'session-groups-panel' }, SafeOverlay)
+      })
+
+      ctx.slots.inject('main', function* () {
+        yield ctx.slots.register({ name: 'main', key: 'session-groups' }, SafePage)
+      })
+
+      ctx.slots.inject('sidebar.panellist', () =>
+        ctx.slots.register({ name: 'sidebar.panellist', id: 'session-groups', order: 90, label: () => '自定义分组' }, SidebarIcon)
+      )
+    }
+
+    exports.apply = apply
+    exports.inject = inject
+    exports.__components = { Page, LeftOverlay, TreeView, SessionRow, GroupRow, MenuItems, ColorPop, SidebarIcon }
+
+    return module.exports
+  }
+})

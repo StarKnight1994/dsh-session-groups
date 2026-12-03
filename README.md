@@ -1,0 +1,80 @@
+# dsh-session-groups
+
+DeepSeek Harness 左侧栏会话列表的**虚拟分组**插件：把会话按自定义标题归组（支持多层嵌套），像 PS 里的图层文件夹一样，只是界面上的组织方式——**不改磁盘目录、不移动、不修改任何会话文件**。
+
+默认保持官方「按工作区 / 目录」的列表，点一下切换按钮即可切到「自定义分组」；两种视图都能用，切换状态持久化在本地，除非手动切回，否则一直生效。
+
+A view-only session grouping panel for DeepSeek Harness: organize sessions into nested, user-defined virtual folders with drag & drop, colors and status lights. Nothing on disk is touched.
+
+## 功能
+
+- **内嵌左栏**：分组面板占据左侧工作区列表的位置（`shell.overlay`），标题 / 搜索 / 新建与官方标题行合成同一行，不额外开页面。
+- **官方视图可随时回落**：`⋯ → 恢复官方工作区列表`，切回官方「按目录」视图；`mode` 持久化，刷新、重启都保持上次的选择。
+- **多层分组**：分组可嵌套，组头 `▾/▸` 折叠。
+- **拖拽**
+  - 会话拖到分组头 = 入组；组内上下拖动 = 排序；拖回「未分组」= 移出。
+  - 拖动分组到另一个分组的**上方 / 下方** = 变成同级（从子组里拖出来也一样）；拖到**中间** = 成为其子组；拖到「未分组」区 = 移到顶层。
+  - 插入位置有 3px 插入线提示，拖动中源行半透明。
+- **就地编辑**：双击组名重命名；组头 `⋯` 与右键菜单同款（新建子分组 / 重命名 / 复制分组名 / 填充色 / 移到顶层 / 删除）。
+- **填充色**：分组与会话都可设填充色（原生取色器 + 预设色），一眼区分类型。
+- **选中标识**：当前打开的会话用**黄色描边呼吸动效**标出（不用填充色，避免与分组配色撞色）。
+- **状态灯**：蓝点 = 运行中，黄点 = 等待回答；来自 Host 只读投影缓存，不干扰官方运行。
+- **固定分区**：「未分组」「已归档」；归档会话只读，拖不进去也不参与分组。
+- **会话右键**：打开 / 置顶 / 归档 / 复制 Session ID / 移出分组 / 填充色。
+- **搜索**：按标题、工作区过滤当前列表。
+
+## 安装
+
+插件是纯 JS、无构建步骤，按普通 DSH 客户端插件安装：
+
+1. 把本仓库放到任意目录，例如 `~/dsh-plugins/dsh-session-groups`。
+2. 在目标 profile 的 `package.json`（`~/.dsh/profiles/<profile>/package.json`）里加依赖与 bundle 条目：
+
+   ```json
+   {
+     "dependencies": {
+       "dsh-session-groups": "link:/absolute/path/to/dsh-session-groups"
+     },
+     "dsh": {
+       "profile": {
+         "bundles": ["...", "dsh-session-groups"]
+       }
+     }
+   }
+   ```
+
+3. 建立 `node_modules/dsh-session-groups` 指向本目录的符号链接（Windows 可用 `New-Item -ItemType SymbolicLink`），或直接用 `plugin_manager install_bundle`，install spec 传 `link:<path>`。
+4. 重启 DSH；左侧栏出现分组面板即安装成功。改 `client.js` 后刷新页面（`Ctrl+Shift+R`）即可，改 `index.js` 需重启。
+
+卸载：从 profile `package.json` 去掉依赖与 bundle 条目、删掉符号链接，重启即可。分组配置只存在浏览器里，卸载不会动任何会话数据。
+
+## 结构
+
+```
+index.js            Host 半：注册同源只读路由 /session-groups-api/{sessions,live-status,health}
+client.js           浏览器半：shell.overlay 面板 + main 页面 + sidebar.panellist 图标（无构建）
+cordis.patch.yml    bundle 插入条目
+icon.svg            插件图标
+```
+
+- 客户端通过 `window.__ModuleLoader__.load({ id, factory })` 注册，`react` 由宿主以 `require('react')` 提供，因此不需要打包器。
+- Host 半只**读**：`~/.dsh/storages/workspace.json`（工作区 / 会话归属 / 归档 / 置顶）与 `~/.dsh/storages/session_projcache/sessions/<id>.json`（标题、cwd、更新时间、轮次、目标）。15s 内存缓存，`?force=1` 强制重读。
+
+## 数据与持久化
+
+- 全部分组状态存在浏览器 `localStorage`，键 `dsh.session-groups.v1`，结构版本 `version: 5`：
+  - `mode`：`custom | official`
+  - `groups[{ id, name, parentId, order, collapsed, color, sessionIds }]`
+  - `pool`：未分组会话（由「全部会话 − 已归组会话」实时派生，只作排序提示）
+  - `sessionColors`、`searchOpen`、`archivedOpen`、`poolOpen`
+- 插件**从不写入**会话或工作区文件。
+
+## 已知限制
+
+- 官方工作区列表通过内联样式折叠，依赖 DSH 的 DOM 结构（`regionArea` / `data-sidebar-workspace-header`）。DSH 大版本升级后若左栏结构变化，选择器可能需要更新。
+- 状态灯只覆盖两个可靠信号（running / waitingAnswer）；「审批中 / 已完成 / 定时任务」暂无稳定字段，未做标记。
+- 会话的归档、置顶走官方 `uiWorkspace` 能力，等价于在官方列表里操作。
+
+## License
+
+MIT
