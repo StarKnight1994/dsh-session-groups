@@ -741,7 +741,8 @@ window.__ModuleLoader__.load({
             ),
             title: group.name,
             onClick: (e) => {
-              if (e && (e.detail > 1 || (e.target && e.target.closest && e.target.closest('button,input,textarea')))) return
+              const t = e && e.target
+              if (t && t.closest && t.closest('button,input,textarea,.sg2-more')) return
               actions.toggle(group.id)
             },
             onContextMenu: (e) => {
@@ -826,18 +827,16 @@ window.__ModuleLoader__.load({
                 },
                 onBlur: commit
               })
-            : h(
-                'span',
-                {
-                  className: 'sg2-name',
-                  onDoubleClick: (e) => {
-                    e.stopPropagation()
-                    setDraft(group.name)
-                    setEditing(true)
-                  }
-                },
-                text(group.name, 60)
-              ),
+            : h('span', { className: 'sg2-name' }, text(group.name, 60)),
+          h('span', {
+            className: 'sg2-more',
+            title: '重命名分组',
+            onClick: (e) => {
+              e.stopPropagation()
+              setDraft(group.name)
+              setEditing(true)
+            }
+          }, '✎'),
           h('span', { className: 'sg2-count' }, String(sessions.length)),
           h('span', {
             className: 'sg2-more',
