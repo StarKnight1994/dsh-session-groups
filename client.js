@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const ACCENT_SOFT = 'rgba(79,110,247,.16)'
     const DRAG_TYPE = 'application/x-dsh-session'
     const DRAG_TYPE_GROUP = 'application/x-dsh-group'
-    const inject = ['slots', 'layout', 'uiWorkspace']
+    const inject = ['slots', 'layout', 'uiWorkspace', 'sessions']
 
     const SWATCHES = ['#4f6ef7', '#2fb67c', '#e0a33a', '#e2726e', '#a77bf3', '#3aa6c9', '#8a94a6']
 
@@ -314,6 +314,30 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Host 侧会话控制器（官方改名入口就在它上面）。 */
+    function sessionService() {
+      if (!serviceCtx) return null
+      try {
+        return serviceCtx.sessions || serviceCtx.get('sessions') || null
+      } catch (err) {
+        return null
+      }
+    }
+
+    /**
+     * 改会话标题：走官方 IPC 的 sessions.using → binding.session.rename，
+     * 与官方右键「重命名」完全同一条链路，改的是 Host 里的真标题。
+     */
+    async function renameSessionTitle(id, title) {
+      const sessions = sessionService()
+      const next = String(title == null ? '' : title).trim()
+      if (!sessions || typeof sessions.using !== 'function') throw new Error('当前 DSH 版本没有会话控制器，无法改名')
+      if (!next) throw new Error('标题不能为空')
+      const result = await sessions.using(id, { source: 'workspaceOperation' }, (reference) => reference.binding.session.rename(next))
+      if (result && result.ok === false) throw new Error((result.error && result.error.message) || '重命名被拒绝')
+      return next
+    }
+
     function openSessionById(id) {
       const ws = service()
       const tryCall = (name) => {
@@ -584,6 +608,17 @@ window.__ModuleLoader__.load({
       '.sg2-color-swatches{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:4px}' +
       '.sg2-swatch{width:16px;height:16px;border-radius:4px;cursor:pointer;border:1px solid color-mix(in srgb, currentColor 20%, transparent)}' +
       '.sg2-swatch.sg2-on{outline:2px solid ' + ACCENT + ';outline-offset:1px}' +
+      '.sg2-dlg-mask{position:fixed;inset:0;z-index:130;display:flex;align-items:center;justify-content:center;background:rgba(15,17,22,.30)}' +
+      '.sg2-dlg{width:min(420px,86vw);padding:14px 14px 12px;border-radius:12px;display:flex;flex-direction:column;gap:10px;border:1px solid color-mix(in srgb, currentColor 16%, transparent);background:color-mix(in srgb, currentColor 6%, Canvas);box-shadow:0 18px 44px rgba(0,0,0,.34)}' +
+      '.sg2-dlg-title{font-size:13px;font-weight:600}' +
+      '.sg2-dlg-input{height:30px;padding:0 9px;border-radius:7px;font:inherit;font-size:12.5px;color:inherit;background:color-mix(in srgb, currentColor 4%, Canvas);border:1px solid color-mix(in srgb, currentColor 22%, transparent);outline:none}' +
+      '.sg2-dlg-input:focus{border-color:' + ACCENT + '}' +
+      '.sg2-dlg-error{font-size:11.5px;color:#e2726e}' +
+      '.sg2-dlg-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:2px}' +
+      '.sg2-dlg-btn{height:27px;padding:0 12px;border-radius:6px;font:inherit;font-size:12px;cursor:pointer;color:inherit;background:color-mix(in srgb, currentColor 8%, transparent);border:1px solid color-mix(in srgb, currentColor 16%, transparent)}' +
+      '.sg2-dlg-btn:hover{background:color-mix(in srgb, currentColor 14%, transparent)}' +
+      '.sg2-dlg-btn:disabled{opacity:.55;cursor:default}' +
+      '.sg2-dlg-ok{background:' + ACCENT + ';border-color:' + ACCENT + ';color:#fff}' +
       '.sg2-page{display:flex;flex-direction:column;gap:10px;padding:16px;font-size:13px;line-height:1.6;height:100%;box-sizing:border-box;overflow:auto}' +
       '.sg2-page-title{font-size:16px;font-weight:600}' +
       '.sg2-page-desc{opacity:.7;max-width:760px}' +
@@ -976,6 +1011,79 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** 会话改名对话框：Enter 提交、Esc 取消、中文输入法组词时不误提交。 */
+    function RenameDialog({ state, onClose, onDone }) {
+      const [value, setValue] = React.useState(state.value || '')
+      const [busy, setBusy] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const inputRef = React.useRef(null)
+      React.useEffect(() => {
+        const timer = setTimeout(() => {
+          const el = inputRef.current
+          if (!el) return
+          el.focus()
+          try {
+            el.select()
+          } catch (err) {}
+        }, 24)
+        return () => clearTimeout(timer)
+      }, [])
+      const submit = async () => {
+        const next = value.trim()
+        if (!next || busy) return
+        setBusy(true)
+        setError('')
+        try {
+          await renameSessionTitle(state.id, next)
+          if (onDone) onDone(next)
+          onClose()
+        } catch (err) {
+          setError(String((err && err.message) || err))
+          setBusy(false)
+        }
+      }
+      return h(
+        'div',
+        {
+          className: 'sg2-dlg-mask',
+          onMouseDown: (e) => {
+            if (e.target === e.currentTarget) onClose()
+          }
+        },
+        h(
+          'div',
+          { className: 'sg2-dlg' },
+          h('div', { className: 'sg2-dlg-title' }, '重命名会话'),
+          h('input', {
+            ref: inputRef,
+            className: 'sg2-dlg-input',
+            value,
+            placeholder: '会话标题',
+            disabled: busy,
+            onChange: (e) => setValue(e.target.value),
+            onKeyDown: (e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                onClose()
+                return
+              }
+              if (e.key === 'Enter' && !(e.nativeEvent && e.nativeEvent.isComposing)) {
+                e.preventDefault()
+                submit()
+              }
+            }
+          }),
+          error ? h('div', { className: 'sg2-dlg-error' }, error) : null,
+          h(
+            'div',
+            { className: 'sg2-dlg-actions' },
+            h('button', { type: 'button', className: 'sg2-dlg-btn', disabled: busy, onClick: onClose }, '取消'),
+            h('button', { type: 'button', className: 'sg2-dlg-btn sg2-dlg-ok', disabled: busy || !value.trim(), onClick: submit }, busy ? '保存中…' : '保存')
+          )
+        )
+      )
+    }
+
     /* ------------------------------------------------------------ tree */
 
     function TreeView({ compact, geo }) {
@@ -986,6 +1094,7 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = React.useState('')
       const [menu, setMenu] = React.useState(null)
       const [colorPop, setColorPop] = React.useState(null)
+      const [renamePop, setRenamePop] = React.useState(null)
 
       const [editReq, setEditReq] = React.useState({ id: null, n: 0 })
       const [poolOver, setPoolOver] = React.useState(false)
@@ -1301,6 +1410,7 @@ window.__ModuleLoader__.load({
         const g = groupOf(sid)
         const items = [
           { icon: '↗', label: '打开会话', run: () => open(sid) },
+          { icon: '✎', label: '重命名会话…', run: () => setRenamePop({ id: sid, value: s.title || '' }) },
           null,
           { icon: '★', label: s.pinned ? '取消置顶' : '置顶会话', run: () => act(sid, s.pinned ? 'unpin' : 'pin') },
           s.archived
@@ -1545,6 +1655,7 @@ window.__ModuleLoader__.load({
             body
           ),
           menu ? h(MenuItems, { items: menu.items, x: menu.x, y: menu.y, onClose: () => setMenu(null) }) : null,
+          renamePop ? h(RenameDialog, { state: renamePop, onClose: () => setRenamePop(null), onDone: () => load(true) }) : null,
           colorPop
             ? h(ColorPop, {
                 x: colorPop.x,
@@ -1739,7 +1850,7 @@ window.__ModuleLoader__.load({
 
     exports.apply = apply
     exports.inject = inject
-    exports.__components = { Page, LeftOverlay, TreeView, SessionRow, GroupRow, MenuItems, ColorPop, SidebarIcon }
+    exports.__components = { Page, LeftOverlay, TreeView, SessionRow, GroupRow, MenuItems, ColorPop, RenameDialog, SidebarIcon }
 
     return module.exports
   }
