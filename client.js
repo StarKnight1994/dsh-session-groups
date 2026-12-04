@@ -78,6 +78,42 @@ window.__ModuleLoader__.load({
       return lum > 0.62 ? '#15171c' : '#ffffff'
     }
 
+    // 未分组会话闲置超过这个时长，插件在启动（页面加载）时自动归入「已归档」。
+    const AUTO_ARCHIVE_DAYS = 7
+    const AUTO_ARCHIVE_MS = AUTO_ARCHIVE_DAYS * 24 * 60 * 60 * 1000
+
+    /**
+     * 「启动时一次性自动归档」的纯计算部分（方便单测）：
+     *   - 名单里仍闲置的保留；官方已归档/会话不存在的丢弃；有新活动的移出（回到未分组）；
+     *   - 未分组、未在名单、未手动撤销、闲置超过 7 天的追加进名单。
+     * @returns {{ next: string[], added: string[] }}
+     */
+    function planAutoArchive(input) {
+      const now = input.now
+      const groups = input.groups || []
+      const live = input.live || []
+      const archivedIds = input.autoArchived || []
+      const skip = input.skip || null
+      const byId = input.byId
+      const get = (id) => (byId && typeof byId.get === 'function' ? byId.get(id) : byId ? byId[id] : null)
+      const grouped = new Set()
+      groups.forEach((g) => (g.sessionIds || []).forEach((sid) => grouped.add(sid)))
+      const stale = []
+      const seen = new Set()
+      archivedIds.forEach((id) => {
+        const s = get(id)
+        if (!s || s.archived || seen.has(id)) return
+        seen.add(id)
+        if (now - (s.updatedAt || 0) > AUTO_ARCHIVE_MS) stale.push(id)
+      })
+      const added = []
+      live.forEach((s) => {
+        if (grouped.has(s.id) || seen.has(s.id) || (skip && skip.has(s.id))) return
+        if (now - (s.updatedAt || 0) > AUTO_ARCHIVE_MS) added.push(s.id)
+      })
+      return { next: stale.concat(added), added: added }
+    }
+
     /* ----------------------------------------------------------- config */
 
     function normalizeConfig(raw) {
@@ -89,7 +125,8 @@ window.__ModuleLoader__.load({
         poolOpen: true,
         groups: [],
         pool: [],
-        sessionColors: {}
+        sessionColors: {},
+        autoArchived: []
       }
       const src = raw && typeof raw === 'object' ? raw : {}
       const out = Object.assign(base, {})
@@ -157,6 +194,14 @@ window.__ModuleLoader__.load({
         if (c) colors[String(key)] = c
       })
       out.sessionColors = colors
+      const auto = []
+      const asrc = Array.isArray(src.autoArchived) ? src.autoArchived : []
+      for (let i = 0; i < asrc.length; i += 1) {
+        const sid = String(asrc[i] || '')
+        if (!sid || auto.indexOf(sid) >= 0) continue
+        auto.push(sid)
+      }
+      out.autoArchived = auto
       return out
     }
 
@@ -667,6 +712,12 @@ window.__ModuleLoader__.load({
       '.sg2-foot .sg2-grow{flex:1}' +
       '.sg2-banner{margin:4px 8px;padding:5px 8px;border-radius:6px;font-size:11px;line-height:1.4;background:color-mix(in srgb, #e0a33a 18%, transparent);border:1px solid color-mix(in srgb, #e0a33a 40%, transparent)}' +
       '.sg2-banner.is-err{background:color-mix(in srgb, #e2726e 18%, transparent);border-color:color-mix(in srgb, #e2726e 45%, transparent)}' +
+      '.sg2-auto{display:flex;align-items:center;gap:6px;margin:4px 8px;padding:5px 8px;border-radius:6px;font-size:11px;line-height:1.4;background:color-mix(in srgb, #5b8def 14%, transparent);border:1px solid color-mix(in srgb, #5b8def 32%, transparent)}' +
+      '.sg2-auto-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+      '.sg2-auto-btn{flex:0 0 auto;border:1px solid color-mix(in srgb, currentColor 30%, transparent);border-radius:4px;background:transparent;color:inherit;font:inherit;font-size:11px;padding:0 6px;height:18px;cursor:pointer}' +
+      '.sg2-auto-btn:hover{background:color-mix(in srgb, currentColor 12%, transparent)}' +
+      '.sg2-auto-x{flex:0 0 auto;border:0;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:1;opacity:.6;cursor:pointer;padding:0 2px}' +
+      '.sg2-auto-x:hover{opacity:1}' +
       '.sg2-menu{position:fixed;z-index:60;min-width:150px;padding:4px;border-radius:8px;font-size:12px;color:inherit;border:1px solid color-mix(in srgb, currentColor 18%, transparent);background:color-mix(in srgb, currentColor 8%, Canvas);backdrop-filter:blur(14px);box-shadow:0 10px 28px rgba(0,0,0,.28)}' +
       '.sg2-menu-item{display:flex;align-items:center;gap:6px;height:27px;padding:0 8px;border-radius:5px;cursor:pointer;white-space:nowrap}' +
       '.sg2-menu-item:hover{background:color-mix(in srgb, currentColor 12%, transparent)}' +
@@ -1172,6 +1223,11 @@ window.__ModuleLoader__.load({
       const [archOver, setArchOver] = React.useState(false)
       const [lastOpen, setLastOpen] = React.useState(lastOpenedId)
       const [, bumpLive] = React.useState(0)
+      // 「超过一周没活动 → 自动归档」：只在每次页面加载（≈ DSH 启动）时校验一次。
+      const [autoNotice, setAutoNotice] = React.useState(null)
+      const autoRanRef = React.useRef(false)
+      // 用户手动撤销过的会话，本次运行内不再被自动归档（下次启动才会重新判定）。
+      const autoSkipRef = React.useRef(new Set())
       const searchRef = React.useRef(null)
 
       const loaded = React.useRef(false)
@@ -1264,13 +1320,14 @@ window.__ModuleLoader__.load({
       const sessions = (data && data.sessions) || []
       const byId = React.useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions])
       const live = React.useMemo(() => sessions.filter((s) => !s.archived), [sessions])
-      const archived = React.useMemo(
-        () =>
-          sessions
-            .filter((s) => s.archived)
-            .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
-        [sessions]
-      )
+      const archived = React.useMemo(() => {
+        const official = sessions.filter((s) => s.archived)
+        const officialIds = new Set(official.map((s) => s.id))
+        // 自动归档 = 本地记下来、官方还没归档的会话，一起显示在「已归档」里。
+        const auto = config.autoArchived.map((id) => byId.get(id)).filter((s) => s && !officialIds.has(s.id))
+        return official.concat(auto).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      }, [sessions, config.autoArchived, byId])
+      const autoArchivedSet = React.useMemo(() => new Set(config.autoArchived), [config.autoArchived])
       const counts = (data && data.counts) || { sessions: sessions.length }
 
       const patch = React.useCallback((fn) => {
@@ -1312,7 +1369,8 @@ window.__ModuleLoader__.load({
         // 以前直接用持久化的 config.pool，那是一份快照，新开的会话永远进不来（只会显示旧的几条）。
         const grouped = new Set()
         config.groups.forEach((g) => g.sessionIds.forEach((sid) => grouped.add(sid)))
-        const rest = live.filter((s) => !grouped.has(s.id))
+        const skip = autoSkipRef.current
+        const rest = live.filter((s) => !grouped.has(s.id) && !autoArchivedSet.has(s.id) && !skip.has(s.id))
         // 持久化的 pool 只当作「手动排序提示」：在里面的按原顺序，其余按最近更新排。
         const rank = new Map()
         config.pool.forEach((sid, i) => rank.set(sid, i))
@@ -1322,7 +1380,30 @@ window.__ModuleLoader__.load({
           if (ra !== rb) return ra - rb
           return (b.updatedAt || 0) - (a.updatedAt || 0)
         })
-      }, [config, live, byId])
+      }, [config, live, byId, autoArchivedSet])
+
+      /**
+       * 启动时的一次性校验：
+       *   - 仍在「未分组」、且最后活动早于 7 天前 → 记入 config.autoArchived（视觉上进「已归档」）；
+       *   - 已被自动归档、但又有新活动（或官方已归档/会话已不存在）→ 自动移出，回到未分组。
+       * 只在每个页面生命周期跑一次，不做实时判定。
+       */
+      React.useEffect(() => {
+        if (!data || autoRanRef.current) return
+        autoRanRef.current = true
+        const plan = planAutoArchive({
+          now: Date.now(),
+          autoArchived: config.autoArchived,
+          groups: config.groups,
+          live: live,
+          byId: byId,
+          skip: autoSkipRef.current
+        })
+        const next = plan.next
+        const changed = next.length !== config.autoArchived.length || next.some((id, i) => id !== config.autoArchived[i])
+        if (changed) patch((c) => { c.autoArchived = next })
+        if (plan.added.length) setAutoNotice({ ids: plan.added })
+      }, [data, byId, live, config, patch])
 
       const hits = React.useMemo(() => {
         const q = query.trim().toLowerCase()
@@ -1516,6 +1597,17 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 撤销自动归档：只把自己记下的「自动归档」名单移出，不触碰官方归档状态
+      const undoAuto = React.useCallback((ids) => {
+        const list = ids || (autoNotice && autoNotice.ids) || []
+        if (!list.length) return
+        list.forEach((id) => autoSkipRef.current.add(id))
+        patch((c) => {
+          c.autoArchived = (c.autoArchived || []).filter((id) => list.indexOf(id) < 0)
+        })
+        setAutoNotice(null)
+      }, [autoNotice, patch])
+
       const openMenu = React.useCallback((sid, e) => {
         const s = byId.get(sid)
         if (!s) return false
@@ -1529,13 +1621,16 @@ window.__ModuleLoader__.load({
             ? { icon: '↩', label: '取消归档', run: () => act(sid, 'unarchive') }
             : { icon: '▣', label: '归档会话', run: () => act(sid, 'archive') },
           { icon: '⧉', label: '复制 Session ID', run: () => act(sid, 'copy') },
+          autoArchivedSet.has(sid)
+            ? { icon: '↩', label: '取消自动归档', run: () => undoAuto([sid]) }
+            : null,
           g ? { icon: '↩', label: '移出分组', run: () => actions.unassign(sid) } : null,
           { sep: true },
           { icon: '◐', label: '填充色…', run: () => setColorPop({ kind: 'session', id: sid, x: e.clientX || 40, y: e.clientY || 40 }) }
         ]
         setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
         return false
-      }, [byId, groupOf, open])
+      }, [byId, groupOf, open, autoArchivedSet, undoAuto])
 
       const openGroupMenu = React.useCallback((gid, e) => {
         const g0 = config.groups.filter((g) => g.id === gid)[0] || {}
@@ -1618,6 +1713,15 @@ window.__ModuleLoader__.load({
             )
           : null,
         error ? h('div', { className: 'sg2-banner is-err' }, error) : null,
+        autoNotice && autoNotice.ids && autoNotice.ids.length
+          ? h(
+              'div',
+              { className: 'sg2-auto' },
+              h('span', { className: 'sg2-auto-txt' }, '已自动归档 ' + autoNotice.ids.length + ' 个超过 ' + AUTO_ARCHIVE_DAYS + ' 天未活动的会话'),
+              h('button', { type: 'button', className: 'sg2-auto-btn', onClick: () => undoAuto() }, '撤销'),
+              h('button', { type: 'button', className: 'sg2-auto-x', title: '知道了', onClick: () => setAutoNotice(null) }, '×')
+            )
+          : null,
         data && data.counts && typeof data.counts.sessions !== 'number'
           ? h('div', { className: 'sg2-banner' }, '会话清单格式异常：counts.sessions 缺失')
           : null,
@@ -1963,6 +2067,7 @@ window.__ModuleLoader__.load({
     exports.apply = apply
     exports.inject = inject
     exports.__components = { Page, LeftOverlay, TreeView, SessionRow, GroupRow, MenuItems, ColorPop, RenameDialog, SidebarIcon }
+    exports.__planAutoArchive = planAutoArchive
 
     return module.exports
   }
