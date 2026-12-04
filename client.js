@@ -128,7 +128,8 @@ window.__ModuleLoader__.load({
         sessionColors: {},
         autoArchived: [],
         poolColor: '',
-        archivedColor: ''
+        archivedColor: '',
+        recentColors: []
       }
       const src = raw && typeof raw === 'object' ? raw : {}
       const out = Object.assign(base, {})
@@ -206,6 +207,14 @@ window.__ModuleLoader__.load({
       out.autoArchived = auto
       out.poolColor = hexColor(src.poolColor)
       out.archivedColor = hexColor(src.archivedColor)
+      // 全局最近使用色：最多 9 个，最近的在前、去重，非法值丢弃
+      const recent = []
+      const rsrc = Array.isArray(src.recentColors) ? src.recentColors : []
+      for (let i = 0; i < rsrc.length && recent.length < 9; i += 1) {
+        const c = hexColor(rsrc[i])
+        if (c && recent.indexOf(c) < 0) recent.push(c)
+      }
+      out.recentColors = recent
       return out
     }
 
@@ -733,6 +742,8 @@ window.__ModuleLoader__.load({
       '.sg2-color-row{display:flex;align-items:center;gap:8px;margin-bottom:6px}' +
       '.sg2-color-input{width:38px;height:26px;padding:0;border:1px solid color-mix(in srgb, currentColor 22%, transparent);border-radius:5px;background:transparent;cursor:pointer}' +
       '.sg2-color-swatches{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:4px}' +
+      '.sg2-color-section{margin:2px 0 6px}' +
+      '.sg2-color-cap{display:block;font-size:10px;opacity:.55;margin:2px 0 4px}' +
       '.sg2-swatch{width:16px;height:16px;border-radius:4px;cursor:pointer;border:1px solid color-mix(in srgb, currentColor 20%, transparent)}' +
       '.sg2-swatch.sg2-on{outline:2px solid ' + ACCENT + ';outline-offset:1px}' +
       '.sg2-paint{width:11px;height:11px;border-radius:3px;flex:0 0 auto;cursor:pointer;border:1px solid color-mix(in srgb, currentColor 32%, transparent)}' +
@@ -1104,7 +1115,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ColorPop({ x, y, value, onPick, onClose }) {
+    function ColorPop({ x, y, value, recent, onPick, onRemember, onClose }) {
       const ref = React.useRef(null)
       React.useEffect(() => {
         const down = (ev) => {
@@ -1126,6 +1137,26 @@ window.__ModuleLoader__.load({
           h('input', { type: 'color', className: 'sg2-color-input', value: hexColor(value) || '#4f6ef7', onChange: (e) => onPick(e.target.value) }),
           h('span', { className: 'sg2-menu-label' }, '调色盘')
         ),
+        recent && recent.length
+          ? h(
+              'div',
+              { className: 'sg2-color-section' },
+              h('span', { className: 'sg2-color-cap' }, '最近使用'),
+              h(
+                'div',
+                { className: 'sg2-color-swatches' },
+                recent.slice(0, 9).map((c) =>
+                  h('span', {
+                    key: 'r:' + c,
+                    className: 'sg2-swatch' + (hexColor(value) === c ? ' sg2-on' : ''),
+                    style: { background: c },
+                    title: c,
+                    onClick: () => onPick(c)
+                  })
+                )
+              )
+            )
+          : null,
         h(
           'div',
           { className: 'sg2-color-swatches' },
@@ -1594,6 +1625,16 @@ window.__ModuleLoader__.load({
             if (c.pool.indexOf(sid) < 0) c.pool.unshift(sid)
           })
         },
+        /* 全局最近使用色：任何调色盘选过的颜色都进这里，最多 9 个，最近在前。 */
+        rememberColor(color) {
+          const c = hexColor(color)
+          if (!c) return
+          patch((cfg) => {
+            const list = Array.isArray(cfg.recentColors) ? cfg.recentColors.filter((x) => x !== c) : []
+            list.unshift(c)
+            cfg.recentColors = list.slice(0, 9)
+          })
+        },
         paint(kind, id, color) {
           patch((c) => {
             if (kind === 'group') {
@@ -1933,9 +1974,11 @@ window.__ModuleLoader__.load({
                 x: colorPop.x,
                 y: colorPop.y,
                 value: colorPopValue(colorPop),
+                recent: config.recentColors,
                 onPick: (color) => {
                   actions.paint(colorPop.kind, colorPop.id, color)
-                  if (!color) setColorPop(null)
+                  if (color) actions.rememberColor(color)
+                  else setColorPop(null)
                 },
                 onClose: () => setColorPop(null)
               })
@@ -1954,9 +1997,11 @@ window.__ModuleLoader__.load({
               x: colorPop.x,
               y: colorPop.y,
               value: colorPopValue(colorPop),
+                recent: config.recentColors,
               onPick: (color) => {
                 actions.paint(colorPop.kind, colorPop.id, color)
-                if (!color) setColorPop(null)
+                if (color) actions.rememberColor(color)
+                else setColorPop(null)
               },
               onClose: () => setColorPop(null)
             })
