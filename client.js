@@ -126,7 +126,9 @@ window.__ModuleLoader__.load({
         groups: [],
         pool: [],
         sessionColors: {},
-        autoArchived: []
+        autoArchived: [],
+        poolColor: '',
+        archivedColor: ''
       }
       const src = raw && typeof raw === 'object' ? raw : {}
       const out = Object.assign(base, {})
@@ -202,6 +204,8 @@ window.__ModuleLoader__.load({
         auto.push(sid)
       }
       out.autoArchived = auto
+      out.poolColor = hexColor(src.poolColor)
+      out.archivedColor = hexColor(src.archivedColor)
       return out
     }
 
@@ -731,6 +735,10 @@ window.__ModuleLoader__.load({
       '.sg2-color-swatches{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:4px}' +
       '.sg2-swatch{width:16px;height:16px;border-radius:4px;cursor:pointer;border:1px solid color-mix(in srgb, currentColor 20%, transparent)}' +
       '.sg2-swatch.sg2-on{outline:2px solid ' + ACCENT + ';outline-offset:1px}' +
+      '.sg2-paint{width:11px;height:11px;border-radius:3px;flex:0 0 auto;cursor:pointer;border:1px solid color-mix(in srgb, currentColor 32%, transparent)}' +
+      '.sg2-paint:hover{outline:2px solid color-mix(in srgb, currentColor 40%, transparent);outline-offset:1px}' +
+      '.sg2-paint.sg2-empty{background:transparent;border-style:dashed;opacity:.5}' +
+      '.sg2-paint.sg2-empty:hover{opacity:1}' +
       '.sg2-dlg-mask{position:fixed;inset:0;z-index:130;display:flex;align-items:center;justify-content:center;background:rgba(15,17,22,.30)}' +
       '.sg2-dlg{width:min(420px,86vw);padding:14px 14px 12px;border-radius:12px;display:flex;flex-direction:column;gap:10px;border:1px solid color-mix(in srgb, currentColor 16%, transparent);background:color-mix(in srgb, currentColor 6%, Canvas);box-shadow:0 18px 44px rgba(0,0,0,.34)}' +
       '.sg2-dlg-title{font-size:13px;font-weight:600}' +
@@ -752,7 +760,7 @@ window.__ModuleLoader__.load({
 
     /* -------------------------------------------------------- components */
 
-    function SessionRow({ session, onOpen, onUnassign, onMenu, color, currentId, onDropTo }) {
+    function SessionRow({ session, onOpen, onColor, onMenu, color, currentId, onDropTo }) {
       const [pos, setPos] = React.useState(null)
       const [dragging, setDragging] = React.useState(false)
       const isCurrent = currentId ? session.id === currentId : session.id === (lastOpenedId || '')
@@ -836,20 +844,21 @@ window.__ModuleLoader__.load({
         st ? h('span', { className: 'sg2-dot', title: st.label, style: { background: st.color, borderColor: st.color } }) : null,
         h('span', { className: 'sg2-name' }, text(session.title || session.id, 80)),
         h('span', { className: 'sg2-time' }, relTime(session.updatedAt)),
-        onUnassign
+        onColor
           ? h('span', {
-              className: 'sg2-mini',
-              title: '移出分组',
+              className: 'sg2-paint' + (color ? '' : ' sg2-empty'),
+              title: color ? '填充色 · 点击更换' : '填充色',
+              style: color ? { background: color } : null,
               onClick: (e) => {
                 e.stopPropagation()
-                onUnassign(session.id)
+                onColor(session.id, e)
               }
-            }, '✕')
+            })
           : null
       )
     }
 
-    function GroupRow({ group, depth, tree, sessionsOf, config, actions, openSession, currentId, onMenu, onSessionMenu, editReq }) {
+    function GroupRow({ group, depth, tree, sessionsOf, config, actions, openSession, currentId, onMenu, onSessionMenu, onSessionColor, editReq }) {
       const [editing, setEditing] = React.useState(false)
       const [draft, setDraft] = React.useState(group.name)
       const [over, setOver] = React.useState(false)
@@ -1013,7 +1022,7 @@ window.__ModuleLoader__.load({
                 currentId,
                 onDropTo: (pos, fromId) => actions.moveSession(fromId || s.id, group.id, s.id, pos),
                 onOpen: openSession,
-                onUnassign: actions.unassign,
+                onColor: onSessionColor,
                 onMenu: onSessionMenu
               })
             )
@@ -1032,6 +1041,7 @@ window.__ModuleLoader__.load({
                 currentId,
                 onMenu,
                 onSessionMenu,
+                onSessionColor,
                 editReq
               })
             )
@@ -1591,6 +1601,11 @@ window.__ModuleLoader__.load({
               if (g) g.color = hexColor(color)
               return
             }
+            if (kind === 'folder') {
+              if (id === 'pool') c.poolColor = color ? hexColor(color) : ''
+              else if (id === 'archived') c.archivedColor = color ? hexColor(color) : ''
+              return
+            }
             if (color) c.sessionColors[id] = hexColor(color)
             else delete c.sessionColors[id]
           })
@@ -1631,6 +1646,10 @@ window.__ModuleLoader__.load({
         setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
         return false
       }, [byId, groupOf, open, autoArchivedSet, undoAuto])
+
+      const openSessionColor = (sid, e) => {
+        setColorPop({ kind: 'session', id: sid, x: (e && e.clientX) || 40, y: (e && e.clientY) || 40 })
+      }
 
       const openGroupMenu = React.useCallback((gid, e) => {
         const g0 = config.groups.filter((g) => g.id === gid)[0] || {}
@@ -1736,6 +1755,7 @@ window.__ModuleLoader__.load({
                   color: config.sessionColors[s.id],
                   currentId: lastOpen,
                   onOpen: open,
+                  onColor: openSessionColor,
                   onMenu: openMenu
                 })
               )
@@ -1752,6 +1772,7 @@ window.__ModuleLoader__.load({
                   currentId: lastOpen,
                   onMenu: openGroupMenu,
                   onSessionMenu: openMenu,
+                  onSessionColor: openSessionColor,
                   editReq
                 })
               ),
@@ -1785,11 +1806,24 @@ window.__ModuleLoader__.load({
                 },
                 h(
                   'div',
-                  { className: 'sg2-row sg2-pool-head', onClick: () => patch((c) => {
-                    c.poolOpen = !c.poolOpen
-                  }) },
+                  {
+                    className: 'sg2-row sg2-pool-head',
+                    style: config.poolColor ? { background: config.poolColor, color: textOn(config.poolColor), opacity: 1 } : null,
+                    onClick: () => patch((c) => {
+                      c.poolOpen = !c.poolOpen
+                    })
+                  },
                   h('span', { className: 'sg2-caret' }, config.poolOpen ? '▾' : '▸'),
                   h('span', { className: 'sg2-name' }, '未分组'),
+                  h('span', {
+                    className: 'sg2-paint' + (config.poolColor ? '' : ' sg2-empty'),
+                    title: config.poolColor ? '文件夹填充色 · 点击更换' : '文件夹填充色',
+                    style: config.poolColor ? { background: config.poolColor } : null,
+                    onClick: (e) => {
+                      e.stopPropagation()
+                      setColorPop({ kind: 'folder', id: 'pool', x: e.clientX || 40, y: e.clientY || 40 })
+                    }
+                  }),
                   h('span', { className: 'sg2-count' }, String(poolSessions.length))
                 ),
                 config.poolOpen
@@ -1801,6 +1835,7 @@ window.__ModuleLoader__.load({
                         currentId: lastOpen,
                         onDropTo: (pos, fromId) => actions.moveSession(fromId || s.id, null, s.id, pos),
                         onOpen: open,
+                        onColor: openSessionColor,
                         onMenu: openMenu,
                         onUnassign: null
                       })
@@ -1814,11 +1849,24 @@ window.__ModuleLoader__.load({
                 { className: 'sg2-pool' },
                 h(
                   'div',
-                  { className: 'sg2-row sg2-pool-head', onClick: () => patch((c) => {
-                    c.archivedOpen = !c.archivedOpen
-                  }) },
+                  {
+                    className: 'sg2-row sg2-pool-head',
+                    style: config.archivedColor ? { background: config.archivedColor, color: textOn(config.archivedColor), opacity: 1 } : null,
+                    onClick: () => patch((c) => {
+                      c.archivedOpen = !c.archivedOpen
+                    })
+                  },
                   h('span', { className: 'sg2-caret' }, config.archivedOpen ? '▾' : '▸'),
                   h('span', { className: 'sg2-name' }, '已归档'),
+                  h('span', {
+                    className: 'sg2-paint' + (config.archivedColor ? '' : ' sg2-empty'),
+                    title: config.archivedColor ? '文件夹填充色 · 点击更换' : '文件夹填充色',
+                    style: config.archivedColor ? { background: config.archivedColor } : null,
+                    onClick: (e) => {
+                      e.stopPropagation()
+                      setColorPop({ kind: 'folder', id: 'archived', x: e.clientX || 40, y: e.clientY || 40 })
+                    }
+                  }),
                   h('span', { className: 'sg2-count' }, String(archived.length))
                 ),
                 config.archivedOpen && !archived.length ? h('div', { className: 'sg2-row', style: { opacity: 0.4, cursor: 'default' } }, '暂无已归档会话') : null,
@@ -1831,6 +1879,7 @@ window.__ModuleLoader__.load({
                         currentId: lastOpen,
                         locked: true,
                         onOpen: open,
+                        onColor: openSessionColor,
                         onMenu: openMenu
                       })
                     )
@@ -1850,6 +1899,13 @@ window.__ModuleLoader__.load({
           )
         )
       )
+
+      const colorPopValue = (p) => {
+        if (!p) return ''
+        if (p.kind === 'group') return (config.groups.filter((g) => g.id === p.id)[0] || {}).color || ''
+        if (p.kind === 'folder') return (p.id === 'pool' ? config.poolColor : config.archivedColor) || ''
+        return config.sessionColors[p.id] || ''
+      }
 
       if (compact && geo) {
         const box = geo.box
@@ -1876,7 +1932,7 @@ window.__ModuleLoader__.load({
             ? h(ColorPop, {
                 x: colorPop.x,
                 y: colorPop.y,
-                value: colorPop.kind === 'group' ? (config.groups.filter((g) => g.id === colorPop.id)[0] || {}).color : config.sessionColors[colorPop.id],
+                value: colorPopValue(colorPop),
                 onPick: (color) => {
                   actions.paint(colorPop.kind, colorPop.id, color)
                   if (!color) setColorPop(null)
@@ -1897,7 +1953,7 @@ window.__ModuleLoader__.load({
           ? h(ColorPop, {
               x: colorPop.x,
               y: colorPop.y,
-              value: colorPop.kind === 'group' ? (config.groups.filter((g) => g.id === colorPop.id)[0] || {}).color : config.sessionColors[colorPop.id],
+              value: colorPopValue(colorPop),
               onPick: (color) => {
                 actions.paint(colorPop.kind, colorPop.id, color)
                 if (!color) setColorPop(null)
