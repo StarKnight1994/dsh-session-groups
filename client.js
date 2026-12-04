@@ -296,11 +296,13 @@ window.__ModuleLoader__.load({
     let dragPayload = null
 
     /* ---------------------------------------------------------- live status */
-    // Host 的 /live-status 只给可靠信号：running（有正在执行的 step）、waitingAnswer（active 的提问）。
-    // 审批中/已完成在投影缓存里没有稳定字段，先不猜，避免黄绿灯乱跳。
+    // 三态与官方左栏同源：蓝=运行中（sessions.list.running）、黄=等审批/等回答（uiSession.pendingInteraction）、
+    // 绿=跑完但还没被打开看过（uiSession.completionUnread，官方只对非主视图会话置位）。
+    // Host 的 /live-status 只在客户端服务不可用时兜底 running / waitingAnswer。
     const DOT = {
       run: '#4f6ef7',
-      ask: '#e0a44a'
+      ask: '#e0a44a',
+      done: '#2fb67c'
     }
     let liveMap = {}
     let liveAt = 0
@@ -380,6 +382,7 @@ window.__ModuleLoader__.load({
             if (!st) return
             const cur = out[id] || {}
             if (st.running) cur.running = true
+            if (st.completionUnread) cur.completionUnread = true
             const kind = pendingKind(st.pendingInteraction)
             if (kind) cur.pendingInteraction = kind
             out[id] = cur
@@ -391,15 +394,20 @@ window.__ModuleLoader__.load({
       return out
     }
 
-    function statusOf(id) {
-      const c = liveClient[id] || {}
-      const s = liveMap[id] || {}
-      const pending = c.pendingInteraction || (s.waitingAnswer ? 'question' : s.pendingInteraction)
+    function sessionStatusOf(c, s) {
+      c = c || {}
+      s = s || {}
+      const pending = pendingKind(c.pendingInteraction) || (s.waitingAnswer ? 'question' : pendingKind(s.pendingInteraction))
       if (pending === 'approval') return { color: DOT.ask, label: '等待审批' }
       if (pending === 'plan-review') return { color: DOT.ask, label: '等待确认计划' }
       if (pending === 'question') return { color: DOT.ask, label: '等待回答' }
       if (c.running === true || s.running) return { color: DOT.run, label: '运行中' }
+      if (c.completionUnread === true || s.completionUnread) return { color: DOT.done, label: '已完成（未查看）' }
       return null
+    }
+
+    function statusOf(id) {
+      return sessionStatusOf(liveClient[id], liveMap[id])
     }
 
     function isSessionDrag(e) {
@@ -476,6 +484,13 @@ window.__ModuleLoader__.load({
       if (tryCall('openSession') || tryCall('open')) {
         lastOpenedId = id
         lastOpenedTs = Date.now()
+        // 打开即视为「已查看」：官方会在该会话成为 mainView 后自行清 completionUnread，
+        // 这里先乐观清一次，避免绿灯在刷新间隔里多亮几秒。
+        const cur = liveClient[id]
+        if (cur && cur.completionUnread) {
+          liveClient[id] = { running: cur.running, pendingInteraction: cur.pendingInteraction, completionUnread: false }
+          liveNotify()
+        }
         console.info('[session-groups] open', id)
         return true
       }
@@ -1304,7 +1319,7 @@ window.__ModuleLoader__.load({
             for (let i = 0; i < keys.length; i += 1) {
               const a = next[keys[i]]
               const b = prev[keys[i]]
-              if (!b || !!a.running !== !!b.running || a.pendingInteraction !== b.pendingInteraction) {
+              if (!b || !!a.running !== !!b.running || a.pendingInteraction !== b.pendingInteraction || !!a.completionUnread !== !!b.completionUnread) {
                 changed = true
                 break
               }
@@ -2169,6 +2184,7 @@ window.__ModuleLoader__.load({
     exports.inject = inject
     exports.__components = { Page, LeftOverlay, TreeView, SessionRow, GroupRow, MenuItems, ColorPop, RenameDialog, SidebarIcon }
     exports.__planAutoArchive = planAutoArchive
+    exports.__sessionStatusOf = sessionStatusOf
 
     return module.exports
   }
