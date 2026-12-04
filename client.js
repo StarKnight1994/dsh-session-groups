@@ -262,7 +262,11 @@ window.__ModuleLoader__.load({
       const local = readStore()
       const localEmpty = !local.groups.length && !local.pool.length && !local.autoArchived.length
       const useRemote = localEmpty || remoteAt > localStamp()
-      if (!useRemote) return
+      if (!useRemote) {
+        // 本地比 Host 新（比如上次同步失败、或换了浏览器编辑过）→ 反向补写 Host
+        if (!localEmpty) pushToHost(local)
+        return
+      }
       storeState = normalizeConfig(config)
       markStamp(remoteAt || Date.now())
       if (saveTimer) {
@@ -334,8 +338,10 @@ window.__ModuleLoader__.load({
     function writeStore(next) {
       storeState = normalizeConfig(next)
       saveConfig(storeState)
-      // 不管本地写入是否被限流，都同步镜像到 Host（真源），否则换端口就又丢一次。
-      if (remoteReady || storeState.groups.length || storeState.pool.length) {
+      // 镜像到 Host（真源），否则换端口就又丢一次。
+      // 但必须等首次 hydrate 完成后再推：否则挂载期的自动归档写入会用「空的本地配置」
+      // 覆盖掉 Host 上已有的分组，等于每次刷新都把分组清空一次。
+      if (remoteReady) {
         pushToHost(storeState)
       }
       storeListeners.forEach((fn) => {
