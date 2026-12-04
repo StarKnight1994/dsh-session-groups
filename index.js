@@ -477,6 +477,39 @@ const routes = [
     run: async () => authUrlInfo(),
   },
   {
+    // 同源落地页：DSH 的 session cookie 是 SameSite=Strict，从 file:// 之类「跨站」页
+    // 直接跳 ?token= 时，303 种下的 cookie 在后续请求里不会被带上（链式跳转仍算跨站），
+    // 于是停在 401。这里先在本源打开一个空壳页，再由它同源跳 token 地址，cookie 就能生效。
+    method: 'GET',
+    path: '/landing',
+    run: async (_ctx, res) => {
+      const info = authUrlInfo()
+      if (!info.ok) {
+        res.writeHead(500, JSON_HEADERS)
+        res.end(JSON.stringify({ ok: false, error: info.error }))
+        return null
+      }
+      const target = info.url.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
+      const body = [
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
+        '<title>正在进入 DeepSeek Harness…</title>',
+        '<style>body{font:14px/1.6 system-ui,"Segoe UI",sans-serif;margin:0;display:flex;',
+        'align-items:center;justify-content:center;height:100vh;color:#2b2f36;background:#fafbfc}',
+        'a{color:#4061f2}</style></head><body><div>',
+        '<p>正在重新登录 DeepSeek Harness…</p>',
+        '<p><a href="', target, '">如果没自动跳转，点这里</a></p>',
+        '</div><script>location.replace("', target, '")</script></body></html>',
+      ].join('')
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+      })
+      res.end(body)
+      return null
+    },
+  },
+  {
     // 可收藏的「重新登录」入口：直接 303 到带 token 的地址，浏览器会种下 cookie。
     method: 'GET',
     path: '/reenter',

@@ -53,7 +53,7 @@ A view-only session grouping panel for DeepSeek Harness: organize sessions into 
 ## 结构
 
 ```
-index.js            Host 半：注册同源路由 /session-groups-api/{sessions,live-status,state,auth-url,health}
+index.js            Host 半：注册同源路由 /session-groups-api/{sessions,live-status,state,auth-url,landing,reenter,health}
 client.js           浏览器半：shell.overlay 面板 + main 页面 + sidebar.panellist 图标（无构建）
 cordis.patch.yml    bundle 插入条目
 icon.svg            插件图标
@@ -75,6 +75,9 @@ icon.svg            插件图标
   - `autoArchived`：被「闲置自动归档」记录下来的会话 id 列表
 - 插件**从不写入**会话或工作区文件；「闲置自动归档」只改本插件的视图，不调用官方归档。
 - `/session-groups-api/auth-url` 返回当前进程的免登录地址（`?token=…`），用于 DSH Web 换端口后页面报 `dsh web authentication required` 时一键重新登录。
+- `/session-groups-api/landing` 是同源落地页：它先用 `location.replace()` 在**本进程 origin** 打开带 token 的地址，再让浏览器种下 cookie。
+  - 为什么需要它：DSH 的会话 cookie 固定为 `SameSite=Strict`，从 `file://` 页面（或任何跨站页面）直接跳 `?token=` 时，303 种下的 cookie 在链式跳转里不会被带上，于是仍停在 401。落地页把「第一次跳转」变成同源，才是可靠路径。
+- `/session-groups-api/reenter` 直接 303 到带 token 的地址（适合在同一站点内收藏/点击的入口）。
 
 ## 已知限制
 
