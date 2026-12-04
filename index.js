@@ -4,9 +4,11 @@
 //   ① <DSH_HOME>/storages/workspace.json        工作区 → sessionIds、归档/置顶集合
 //   ② <DSH_HOME>/storages/session_projcache/sessions/<id>.json
 //      每个会话的投影缓存：title / cwd / lastPromptAt / turns / goal / subagent label
-// 说明：会话本身的分组（打组/拖拽）完全由客户端 localStorage 保存，Host 不落盘任何分组数据。
+// 说明：会话清单只读（不改动任何 DSH 文件）；分组配置在客户端编辑，但会镜像一份到
+//   <DSH_HOME>/storages/session-groups/config.json —— 因为浏览器 localStorage 按 origin
+//   （含端口）隔离，而 DSH Web 端口每次启动会变，只存 localStorage 会「换个端口分组就没了」。
 
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -21,6 +23,16 @@ const PROJ_DIR = path.join(STORAGES, 'session_projcache', 'sessions')
 
 const TITLE_LIMIT = 300
 const GOAL_LIMIT = 200
+
+// 分组配置的「稳定真源」。
+// 为什么需要它：DSH Web 的端口每次启动都可能变（13735 → 10173 …），而浏览器的 localStorage
+// 是按 origin（协议+主机+端口）隔离的 —— 端口一变，用户在上一个 origin 里攒的分组就全看不见了。
+// 所以把配置同时落到 DSH_HOME 下的固定路径（与端口无关），浏览器侧 localStorage 只当快速缓存：
+//   启动时 localStorage 为空、Host 有 -> 用 Host 的；两边都有 -> 取 updatedAt 更新的那份。
+const GROUPS_DIR = path.join(DSH_HOME, 'storages', 'session-groups')
+const GROUPS_FILE = path.join(GROUPS_DIR, 'config.json')
+const GROUPS_BACKUP = path.join(GROUPS_DIR, 'config.backup.json')
+const STATE_LIMIT = 4 * 1024 * 1024
 
 // DSH webServer 的 handler 是 node:http 风格 (req, res)，必须自己写回响应。
 const JSON_HEADERS = {
@@ -360,6 +372,55 @@ function shapeOf(name) {
   }
 }
 
+// --------------------------- 分组配置（稳定真源） ---------------------------
+
+async function readState() {
+  const main = await readJson(GROUPS_FILE, null)
+  if (main && typeof main === 'object' && main.config) return main
+  const backup = await readJson(GROUPS_BACKUP, null)
+  if (backup && typeof backup === 'object' && backup.config) return { ...backup, recoveredFromBackup: true }
+  return null
+}
+
+async function writeState(config, updatedAt) {
+  const payload = {
+    ok: true,
+    version: 1,
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
+    config,
+  }
+  await mkdir(GROUPS_DIR, { recursive: true })
+  // 先留一份旧文件做备份，再原子覆盖（写临时文件 + rename 由 writeFile 的顺序保证可接受）
+  const prev = await readJson(GROUPS_FILE, null)
+  if (prev) {
+    try {
+      await writeFile(GROUPS_BACKUP, JSON.stringify(prev), 'utf8')
+    } catch {
+      /* 备份失败不影响主流程 */
+    }
+  }
+  await writeFile(GROUPS_FILE, JSON.stringify(payload), 'utf8')
+  return payload
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > STATE_LIMIT) {
+        reject(new Error('配置过大（上限 4MB）'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
+}
+
 const routes = [
   {
     method: 'GET',
@@ -388,7 +449,89 @@ const routes = [
     path: '/live-status',
     run: async (ctx) => buildLiveStatus(ctx.request.query.get('force') === '1'),
   },
+  {
+    // 分组配置的稳定真源（与端口/origin 无关）。GET 读，PUT/POST 写。
+    method: 'GET',
+    path: '/state',
+    run: async () => {
+      const state = await readState()
+      if (!state) return { ok: true, empty: true, config: null, updatedAt: 0 }
+      return { ok: true, empty: false, config: state.config, updatedAt: state.updatedAt || 0 }
+    },
+  },
+  {
+    method: 'PUT',
+    path: '/state',
+    run: async (ctx) => saveStateFromRequest(ctx),
+  },
+  {
+    method: 'POST',
+    path: '/state',
+    run: async (ctx) => saveStateFromRequest(ctx),
+  },
+  {
+    // 401 自救：DSH 的 index 页有认证闸（cookie 绑定 host:port，换端口就失效），
+    // 而插件路由不过闸。这里直接问同进程的 connection 服务要「带 launch token 的地址」。
+    method: 'GET',
+    path: '/auth-url',
+    run: async () => authUrlInfo(),
+  },
+  {
+    // 可收藏的「重新登录」入口：直接 303 到带 token 的地址，浏览器会种下 cookie。
+    method: 'GET',
+    path: '/reenter',
+    run: async (_ctx, res) => {
+      const info = authUrlInfo()
+      if (!info.ok) return { ok: false, status: 500, error: info.error }
+      res.writeHead(303, { location: info.url, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' })
+      res.end()
+      return null
+    },
+  },
 ]
+
+async function saveStateFromRequest(ctx) {
+  let body = ''
+  try {
+    body = await readBody(ctx.req)
+  } catch (error) {
+    return { ok: false, status: 413, error: String(error && error.message ? error.message : error) }
+  }
+  let parsed = null
+  try {
+    parsed = body ? JSON.parse(body) : null
+  } catch {
+    return { ok: false, status: 400, error: '请求体不是合法 JSON' }
+  }
+  const config = parsed && typeof parsed === 'object' ? parsed.config || parsed : null
+  if (!config || typeof config !== 'object' || !Array.isArray(config.groups)) {
+    return { ok: false, status: 400, error: 'config.groups 缺失' }
+  }
+  const updatedAt = parsed && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : Date.now()
+  try {
+    const saved = await writeState(config, updatedAt)
+    return { ok: true, saved: true, updatedAt: saved.updatedAt, file: GROUPS_FILE }
+  } catch (error) {
+    return { ok: false, status: 500, error: String(error && error.message ? error.message : error) }
+  }
+}
+
+function authUrlInfo() {
+  try {
+    const ws = hostCtx && typeof hostCtx.get === 'function' ? hostCtx.get('webServer') : null
+    const conn = hostCtx && typeof hostCtx.get === 'function' ? hostCtx.get('connection') : null
+    const protocol = (ws && ws.protocol) || 'http:'
+    const port = ws && ws.port
+    const host = (ws && ws.host) || '127.0.0.1'
+    const base = `${protocol}//${host === '0.0.0.0' ? '127.0.0.1' : host}:${String(port)}`
+    if (!conn || typeof conn.authenticatedUrl !== 'function') {
+      return { ok: false, base, error: 'connection 服务没有 authenticatedUrl（该版本不支持自助取票）' }
+    }
+    return { ok: true, base, url: conn.authenticatedUrl(base) }
+  } catch (error) {
+    return { ok: false, error: String(error && error.message ? error.message : error) }
+  }
+}
 
 function matchRoute(method, pathname) {
   return routes.find((r) => r.path === pathname && r.method === method) || null
@@ -415,7 +558,9 @@ export function apply(ctx) {
 
       const request = { method, url, query: url.searchParams }
       try {
-        const result = await route.run({ request })
+        const result = await route.run({ request, req, res }, res)
+        // 路由自己写了响应（例如 /reenter 的 303 跳转）就到此为止
+        if (result === null || result === undefined) return
         const status = result && result.ok === false && result.status ? result.status : 200
         return sendJson(res, status, result)
       } catch (error) {

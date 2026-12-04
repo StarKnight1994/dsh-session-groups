@@ -228,6 +228,87 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // localStorage 是按 origin（含端口）隔离的，而 DSH Web 端口每次启动都可能变。
+    // 所以真源放在 Host 的 <DSH_HOME>/storages/session-groups/config.json，localStorage 只是缓存。
+    // 时间戳也一起存：两边都有时取更新的那份，避免「旧端口页面把新配置覆盖回去」。
+    const STAMP_KEY = 'dsh.session-groups.stamp'
+
+    function localStamp() {
+      try {
+        const n = Number(window.localStorage.getItem(STAMP_KEY))
+        return Number.isFinite(n) ? n : 0
+      } catch {
+        return 0
+      }
+    }
+
+    function markStamp(ts) {
+      try {
+        window.localStorage.setItem(STAMP_KEY, String(ts))
+      } catch {
+        /* ignore */
+      }
+    }
+
+    let remoteReady = false
+    let remoteAt = 0
+
+    function applyRemoteConfig(config, updatedAt) {
+      remoteReady = true
+      remoteAt = updatedAt || 0
+      if (!config) return
+      // 用内存里的当前配置判断「本地是不是空的」，而不是再读一次 localStorage：
+      // 本地写入有 120ms 节流，刚编辑完立刻 hydrate 时 localStorage 可能还是旧值。
+      const local = readStore()
+      const localEmpty = !local.groups.length && !local.pool.length && !local.autoArchived.length
+      const useRemote = localEmpty || remoteAt > localStamp()
+      if (!useRemote) return
+      storeState = normalizeConfig(config)
+      markStamp(remoteAt || Date.now())
+      if (saveTimer) {
+        clearTimeout(saveTimer)
+        saveTimer = null
+      }
+      try {
+        window.localStorage.setItem(LS_KEY, JSON.stringify(storeState))
+      } catch (err) {
+        console.warn('[session-groups] hydrate save failed', err)
+      }
+      storeListeners.forEach((fn) => {
+        try {
+          fn()
+        } catch (err) {
+          console.warn('[session-groups] listener failed', err)
+        }
+      })
+    }
+
+    function hydrateFromHost() {
+      return fetch(API + '/state', { headers: { accept: 'application/json' } })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data || !data.ok) return
+          applyRemoteConfig(data.config, data.updatedAt)
+        })
+        .catch((err) => console.warn('[session-groups] hydrate failed', err))
+    }
+
+    function pushToHost(config) {
+      const updatedAt = Date.now()
+      markStamp(updatedAt)
+      remoteAt = updatedAt
+      remoteReady = true
+      try {
+        fetch(API + '/state', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ updatedAt, config })
+        }).catch((err) => console.warn('[session-groups] state push failed', err))
+      } catch (err) {
+        console.warn('[session-groups] state push failed', err)
+      }
+    }
+
     let saveTimer = null
 
     function saveConfig(config) {
@@ -253,6 +334,10 @@ window.__ModuleLoader__.load({
     function writeStore(next) {
       storeState = normalizeConfig(next)
       saveConfig(storeState)
+      // 不管本地写入是否被限流，都同步镜像到 Host（真源），否则换端口就又丢一次。
+      if (remoteReady || storeState.groups.length || storeState.pool.length) {
+        pushToHost(storeState)
+      }
       storeListeners.forEach((fn) => {
         try {
           fn()
@@ -1733,7 +1818,8 @@ window.__ModuleLoader__.load({
       }, [data, sessions, actions])
 
       // 撤销自动归档：只把自己记下的「自动归档」名单移出，不触碰官方归档状态
-      const undoAuto = React.useCallback((ids) => {        const list = ids || (autoNotice && autoNotice.ids) || []
+      const undoAuto = React.useCallback((ids) => {
+        const list = ids || (autoNotice && autoNotice.ids) || []
         if (!list.length) return
         list.forEach((id) => autoSkipRef.current.add(id))
         patch((c) => {
@@ -1965,8 +2051,7 @@ window.__ModuleLoader__.load({
                         currentId: lastOpen,
                         onDropTo: (pos, fromId) => actions.moveSession(fromId || s.id, null, s.id, pos),
                         onOpen: open,
-                        onMenu: openMenu,
-                        onUnassign: null
+                        onMenu: openMenu
                       })
                     )
                   : null
@@ -2234,6 +2319,9 @@ window.__ModuleLoader__.load({
       } catch (err) {
         console.warn('[session-groups] style inject failed', err)
       }
+
+      // 从 Host 的稳定真源补齐配置（换端口 / 换浏览器 / 清了 localStorage 都能救回来）
+      hydrateFromHost()
 
       ctx.slots.inject('shell.overlay', function* () {
         yield ctx.slots.register({ name: 'shell.overlay', id: 'session-groups-panel' }, SafeOverlay)
