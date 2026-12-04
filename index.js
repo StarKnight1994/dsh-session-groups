@@ -490,15 +490,23 @@ const routes = [
         return null
       }
       const target = info.url.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
+      const targetJs = JSON.stringify(info.url)
       const body = [
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
         '<title>正在进入 DeepSeek Harness…</title>',
         '<style>body{font:14px/1.6 system-ui,"Segoe UI",sans-serif;margin:0;display:flex;',
         'align-items:center;justify-content:center;height:100vh;color:#2b2f36;background:#fafbfc}',
         'a{color:#4061f2}</style></head><body><div>',
-        '<p>正在重新登录 DeepSeek Harness…</p>',
-        '<p><a href="', target, '">如果没自动跳转，点这里</a></p>',
-        '</div><script>location.replace("', target, '")</script></body></html>',
+        '<p id="msg">正在重新登录 DeepSeek Harness…</p>',
+        '<p><a id="manual" href="', target, '">如果没自动跳转，点这里</a></p>',
+        '</div><script>',
+        'var target = ', targetJs, ';',
+        // 同源 fetch 先把 token 换成 cookie（fetch 与页面同源，cookie 一定被接受），
+        // 成功就跳到干净的 /；失败再退回直接跳 token 地址。
+        'fetch(target, { cache: "no-store", redirect: "follow", credentials: "same-origin" })',
+        '.then(function (r) { location.replace(r.status === 401 ? target : "/"); })',
+        '.catch(function () { location.replace(target); });',
+        '</script></body></html>',
       ].join('')
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
