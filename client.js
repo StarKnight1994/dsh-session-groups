@@ -469,6 +469,79 @@ window.__ModuleLoader__.load({
       return next
     }
 
+    /* ---------- 新建会话并归入分组 ----------
+       走官方 uiWorkspace.startSession(workspaceId) 开一个空白新会话（与点「新建会话」同一条路径），
+       然后在会话列表里认出「刚出现且不在旧清单里」的那一条，把它塞进指定分组。
+       startSession 只接受 workspaceId，没有「挂到某个分组」的概念，所以这里用「记录旧 id 集合 →
+       等清单刷新 → 认领新 id」的方式补上这一步。 */
+    let pendingNew = null
+
+    function createSessionInGroup(groupId, knownIds, workspaceId) {
+      const ws = service()
+      if (!ws || typeof ws.startSession !== 'function') {
+        console.warn('[session-groups] uiWorkspace.startSession unavailable')
+        return false
+      }
+      let knownClient = new Set()
+      try {
+        const list = serviceCtx && serviceCtx.sessions && serviceCtx.sessions.list
+        const snap = list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
+        if (snap && Array.isArray(snap.ids)) knownClient = new Set(snap.ids)
+      } catch (err) {
+        console.warn('[session-groups] read client session list failed', err)
+      }
+      pendingNew = { groupId, known: knownIds || new Set(), knownClient, workspaceId, at: Date.now() }
+      try {
+        ws.startSession(workspaceId)
+        return true
+      } catch (err) {
+        console.warn('[session-groups] startSession failed', err)
+        pendingNew = null
+        return false
+      }
+    }
+
+    // 空白新会话可能还没落到 Host 的投影缓存里，所以优先用客户端会话清单认领。
+    function takePendingNewClient() {
+      const p = pendingNew
+      if (!p) return null
+      if (Date.now() - p.at > 60000) {
+        pendingNew = null
+        return null
+      }
+      try {
+        const list = serviceCtx && serviceCtx.sessions && serviceCtx.sessions.list
+        const snap = list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
+        const ids = snap && Array.isArray(snap.ids) ? snap.ids : []
+        for (const id of ids) {
+          if (p.knownClient.has(id)) continue
+          if (p.known.has(id)) continue
+          pendingNew = null
+          return { groupId: p.groupId, id }
+        }
+      } catch (err) {
+        /* 拿不到客户端清单就走 Host 兜底 */
+      }
+      return null
+    }
+
+    function takePendingNew(sessions) {
+      const p = pendingNew
+      if (!p) return null
+      if (Date.now() - p.at > 60000) {
+        pendingNew = null
+        return null
+      }
+      for (const s of sessions || []) {
+        if (s.archived) continue
+        if (p.known.has(s.id)) continue
+        if (p.workspaceId && s.workspaceId !== p.workspaceId) continue
+        pendingNew = null
+        return { groupId: p.groupId, id: s.id }
+      }
+      return null
+    }
+
     function openSessionById(id) {
       const ws = service()
       const tryCall = (name) => {
@@ -1444,6 +1517,13 @@ window.__ModuleLoader__.load({
         if (plan.added.length) setAutoNotice({ ids: plan.added })
       }, [data, byId, live, config, patch])
 
+      // 右键「新建会话到此分组」之后：等清单刷出新会话 id，直接把它归进那个分组。
+      React.useEffect(() => {
+        if (!data) return
+        const claimed = takePendingNewClient() || takePendingNew(sessions)
+        if (claimed) actions.moveSession(claimed.id, claimed.groupId, null, 'after')
+      }, [data, sessions, actions])
+
       const hits = React.useMemo(() => {
         const q = query.trim().toLowerCase()
         if (!q) return []
@@ -1700,6 +1780,16 @@ window.__ModuleLoader__.load({
       const openGroupMenu = React.useCallback((gid, e) => {
         const g0 = config.groups.filter((g) => g.id === gid)[0] || {}
         const items = [
+          { icon: '＋', label: '新建会话到此分组', run: () => {
+            const members = sessionsOf(gid)
+            const fallback = (byId.get(lastOpen) || {}).workspaceId
+            const workspaceId = (members[0] || {}).workspaceId || fallback
+            const known = new Set(sessions.map((s) => s.id))
+            if (createSessionInGroup(gid, known, workspaceId)) {
+              setTimeout(() => { void load(true) }, 1200)
+              setTimeout(() => { void load(true) }, 3000)
+            }
+          } },
           { icon: '＋', label: '新建子分组', run: () => actions.create(gid) },
           { icon: '✎', label: '重命名', run: () => actions.requestEdit(gid) },
           { icon: '▤', label: '复制此分组名', run: () => copyText((config.groups.filter((g) => g.id === gid)[0] || {}).name || '') },
@@ -1710,7 +1800,7 @@ window.__ModuleLoader__.load({
         ].filter(Boolean)
         setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
         return false
-      }, [config, actions])
+      }, [config, actions, sessions, sessionsOf, byId, lastOpen, load])
 
       const head = h(
         'div',
@@ -2163,6 +2253,8 @@ window.__ModuleLoader__.load({
     exports.__components = { Page, LeftOverlay, TreeView, SessionRow, GroupRow, MenuItems, ColorPop, RenameDialog, SidebarIcon }
     exports.__planAutoArchive = planAutoArchive
     exports.__sessionStatusOf = sessionStatusOf
+    exports.__createSessionInGroup = createSessionInGroup
+    exports.__takePendingNew = takePendingNew
 
     return module.exports
   }
