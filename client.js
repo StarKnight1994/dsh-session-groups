@@ -67,6 +67,17 @@ window.__ModuleLoader__.load({
       return 'color-mix(in srgb, ' + c + ' ' + Math.round(alpha * 100) + '%, transparent)'
     }
 
+    // 填充色用真实颜色（不兑透明度），文字颜色按亮度自动取黑/白，避免「一填充就变淡」。
+    function textOn(color) {
+      const c = hexColor(color)
+      if (!c) return 'inherit'
+      const r = parseInt(c.slice(1, 3), 16)
+      const g = parseInt(c.slice(3, 5), 16)
+      const b = parseInt(c.slice(5, 7), 16)
+      const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+      return lum > 0.62 ? '#15171c' : '#ffffff'
+    }
+
     /* ----------------------------------------------------------- config */
 
     function normalizeConfig(raw) {
@@ -634,8 +645,15 @@ window.__ModuleLoader__.load({
       '.sg2-mini{font-size:11px;opacity:.5;padding:0 4px;border-radius:4px;cursor:pointer;flex:0 0 auto}' +
       '.sg2-mini:hover{background:color-mix(in srgb, currentColor 15%, transparent);opacity:1}' +
       '.sg2-over{box-shadow:inset 0 0 0 1px ' + ACCENT + '}' +
-      '.sg2-sess.sg2-cur{border-color:rgba(224,164,74,.92);animation:sg2-pulse 1.8s ease-in-out infinite}' +
-      '@keyframes sg2-pulse{0%,100%{box-shadow:0 0 0 0 rgba(224,164,74,.5)}50%{box-shadow:0 0 0 2.5px rgba(224,164,74,.16)}}' +
+      // 当前打开会话：沿边框转动的金色光环（比缩放脉冲明显），内部文字/底色不受影响
+      '.sg2-sess.sg2-cur{border-color:transparent}' +
+      '.sg2-sess.sg2-cur::before{content:"";position:absolute;inset:-1px;border-radius:6px;padding:1.5px;pointer-events:none;z-index:8;' +
+      'background:conic-gradient(from var(--sg2-ang),rgba(224,164,74,0) 0deg,rgba(224,164,74,.95) 70deg,rgba(224,164,74,.18) 150deg,rgba(224,164,74,0) 190deg,rgba(224,164,74,.95) 300deg,rgba(224,164,74,0) 360deg);' +
+      '-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude;' +
+      'animation:sg2-spin 1.9s linear infinite}' +
+      '.sg2-sess.sg2-cur::after{content:"";position:absolute;inset:0;border-radius:5px;pointer-events:none;z-index:7;box-shadow:0 0 9px rgba(224,164,74,.32) inset}' +
+      '@property --sg2-ang{syntax:"<angle>";initial-value:0deg;inherits:false}' +
+      '@keyframes sg2-spin{to{--sg2-ang:360deg}}' +
       '.sg2-sess.sg2-drag,.sg2-ghead.sg2-drag{opacity:.45}' +
       '.sg2-row.sg2-before::before{content:"";position:absolute;z-index:9;left:6px;right:6px;top:-1px;height:3px;border-radius:2px;background:' + ACCENT + ';box-shadow:0 0 0 1px color-mix(in srgb, ' + ACCENT + ' 40%, transparent)}' +
       '.sg2-row.sg2-after::after{content:"";position:absolute;z-index:9;left:6px;right:6px;bottom:-1px;height:3px;border-radius:2px;background:' + ACCENT + ';box-shadow:0 0 0 1px color-mix(in srgb, ' + ACCENT + ' 40%, transparent)}' +
@@ -726,7 +744,7 @@ window.__ModuleLoader__.load({
           className: 'sg2-row sg2-sess' + (isCurrent ? ' sg2-cur' : '') + (dragging ? ' sg2-drag' : '') + (pos === 'before' ? ' sg2-before' : pos === 'after' ? ' sg2-after' : ''),
           draggable: true,
           title: title,
-          style: color ? { background: tint(color, 0.1), boxShadow: 'inset 2px 0 0 ' + color } : undefined,
+          style: color ? { background: color, color: textOn(color), boxShadow: 'inset 2px 0 0 rgba(0,0,0,.28)' } : undefined,
           onClick: (e) => {
             if (e) {
               e.preventDefault()
@@ -766,7 +784,6 @@ window.__ModuleLoader__.load({
         h('span', { className: 'sg2-caret sg2-hidden' }, '·'),
         st ? h('span', { className: 'sg2-dot', title: st.label, style: { background: st.color, borderColor: st.color } }) : null,
         h('span', { className: 'sg2-name' }, text(session.title || session.id, 80)),
-        isCurrent ? h('span', { className: 'sg2-mini', title: '当前打开的会话' }, '•') : null,
         h('span', { className: 'sg2-time' }, relTime(session.updatedAt)),
         onUnassign
           ? h('span', {
@@ -826,7 +843,7 @@ window.__ModuleLoader__.load({
             draggable: !editing,
             style: Object.assign(
               { marginLeft: depth * 12 + 'px' },
-              group.color ? { background: tint(group.color, 0.16) } : null
+              group.color ? { background: group.color, color: textOn(group.color) } : null
             ),
             title: group.name,
             onClick: (e) => {
