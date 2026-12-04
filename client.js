@@ -1517,13 +1517,6 @@ window.__ModuleLoader__.load({
         if (plan.added.length) setAutoNotice({ ids: plan.added })
       }, [data, byId, live, config, patch])
 
-      // 右键「新建会话到此分组」之后：等清单刷出新会话 id，直接把它归进那个分组。
-      React.useEffect(() => {
-        if (!data) return
-        const claimed = takePendingNewClient() || takePendingNew(sessions)
-        if (claimed) actions.moveSession(claimed.id, claimed.groupId, null, 'after')
-      }, [data, sessions, actions])
-
       const hits = React.useMemo(() => {
         const q = query.trim().toLowerCase()
         if (!q) return []
@@ -1731,9 +1724,16 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 右键「新建会话到此分组」之后：等清单刷出新会话 id，直接把它归进那个分组。
+      // 必须放在 actions 之后，否则 useEffect 定义期就会读到未初始化的 actions（TDZ）。
+      React.useEffect(() => {
+        if (!data) return
+        const claimed = takePendingNewClient() || takePendingNew(sessions)
+        if (claimed) actions.moveSession(claimed.id, claimed.groupId, null, 'after')
+      }, [data, sessions, actions])
+
       // 撤销自动归档：只把自己记下的「自动归档」名单移出，不触碰官方归档状态
-      const undoAuto = React.useCallback((ids) => {
-        const list = ids || (autoNotice && autoNotice.ids) || []
+      const undoAuto = React.useCallback((ids) => {        const list = ids || (autoNotice && autoNotice.ids) || []
         if (!list.length) return
         list.forEach((id) => autoSkipRef.current.add(id))
         patch((c) => {
