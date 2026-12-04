@@ -261,7 +261,10 @@ window.__ModuleLoader__.load({
       // 本地写入有 120ms 节流，刚编辑完立刻 hydrate 时 localStorage 可能还是旧值。
       const local = readStore()
       const localEmpty = !local.groups.length && !local.pool.length && !local.autoArchived.length
-      const useRemote = localEmpty || remoteAt > localStamp()
+      // 「本地有分组」才算真有内容；只有 autoArchived 不算（换端口后常出现的半残状态）。
+      const localRich = local.groups.length > 0
+      const remoteRich = !!(config.groups && config.groups.length)
+      const useRemote = localEmpty || (remoteRich && !localRich) || remoteAt > localStamp()
       if (!useRemote) {
         // 本地比 Host 新（比如上次同步失败、或换了浏览器编辑过）→ 反向补写 Host
         if (!localEmpty) pushToHost(local)
