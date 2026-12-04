@@ -53,18 +53,19 @@ A view-only session grouping panel for DeepSeek Harness: organize sessions into 
 ## 结构
 
 ```
-index.js            Host 半：注册同源只读路由 /session-groups-api/{sessions,live-status,health}
+index.js            Host 半：注册同源路由 /session-groups-api/{sessions,live-status,state,auth-url,health}
 client.js           浏览器半：shell.overlay 面板 + main 页面 + sidebar.panellist 图标（无构建）
 cordis.patch.yml    bundle 插入条目
 icon.svg            插件图标
 ```
 
 - 客户端通过 `window.__ModuleLoader__.load({ id, factory })` 注册，`react` 由宿主以 `require('react')` 提供，因此不需要打包器。
-- Host 半只**读**：`~/.dsh/storages/workspace.json`（工作区 / 会话归属 / 归档 / 置顶）与 `~/.dsh/storages/session_projcache/sessions/<id>.json`（标题、cwd、更新时间、轮次、目标）。15s 内存缓存，`?force=1` 强制重读。
+- Host 半只**读**会话与工作区：`~/.dsh/storages/workspace.json`（工作区 / 会话归属 / 归档 / 置顶）与 `~/.dsh/storages/session_projcache/sessions/<id>.json`（标题、cwd、更新时间、轮次、目标）。15s 内存缓存，`?force=1` 强制重读。
+- 分组配置**双写**：浏览器 `localStorage`（快） + `~/.dsh/storages/session-groups/config.json`（稳）。页面加载时本地为空或 Host 版本更新，就以 Host 为准回填；每次改动 `PUT /state` 落盘。这样 DSH Web 换端口（`localStorage` 按 origin 隔离）或换浏览器都不会丢分组。
 
 ## 数据与持久化
 
-- 全部分组状态存在浏览器 `localStorage`，键 `dsh.session-groups.v1`，结构版本 `version: 5`：
+- 分组状态以 `localStorage` 键 `dsh.session-groups.v1` 与 `~/.dsh/storages/session-groups/config.json` 两个副本保存，结构版本 `version: 5`：
   - `mode`：`custom | official`
   - `groups[{ id, name, parentId, order, collapsed, color, sessionIds }]`
   - `pool`：未分组会话（由「全部会话 − 已归组会话」实时派生，只作排序提示）
@@ -73,6 +74,7 @@ icon.svg            插件图标
 - `recentColors`：全局最近使用的颜色，最多 9 个，最近的在前
   - `autoArchived`：被「闲置自动归档」记录下来的会话 id 列表
 - 插件**从不写入**会话或工作区文件；「闲置自动归档」只改本插件的视图，不调用官方归档。
+- `/session-groups-api/auth-url` 返回当前进程的免登录地址（`?token=…`），用于 DSH Web 换端口后页面报 `dsh web authentication required` 时一键重新登录。
 
 ## 已知限制
 
