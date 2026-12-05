@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-groups",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "description": "View-only session grouping for DeepSeek Harness: nested virtual folders, drag & drop, colors and status lights in the left sidebar. Nothing on disk is touched.",
   "type": "module",
   "icon": "./icon.svg",

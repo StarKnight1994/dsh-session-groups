@@ -874,6 +874,11 @@ window.__ModuleLoader__.load({
       '.sg2-sess{cursor:pointer;margin-left:0 !important;padding-left:6px}' +
       '.sg2-hidden{visibility:hidden}' +
       '.sg2-caret{width:12px;flex:0 0 12px;opacity:.65;font-size:10px;display:inline-flex;justify-content:center}' +
+      '.sg2-fork-toggle{opacity:.85;cursor:pointer;border-radius:3px}' +
+      '.sg2-fork-toggle:hover{background:color-mix(in srgb, currentColor 16%, transparent)}' +
+      '.sg2-forkmark{opacity:.4}' +
+      '.sg2-sess.sg2-fork{position:relative}' +
+      '.sg2-sess.sg2-fork::before{content:"";position:absolute;left:-7px;top:0;bottom:0;width:1px;background:color-mix(in srgb, currentColor 18%, transparent)}' +
       '.sg2-dot{width:9px;height:9px;border-radius:3px;flex:0 0 auto;border:1px solid color-mix(in srgb, currentColor 16%, transparent)}' +
       '.sg2-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}' +
       '.sg2-count{font-size:10px;opacity:.45;flex:0 0 auto}' +
@@ -949,7 +954,71 @@ window.__ModuleLoader__.load({
 
     /* -------------------------------------------------------- components */
 
-    function SessionRow({ session, onOpen, onMenu, color, currentId, onDropTo }) {
+    // -------------------------------------------------- fork 血缘（推断）
+    // DSH 的普通分叉不写 parentSessionId（见 app.asar 注释：fork 只复制事件前缀），
+    // 但会继承 isSeeded=true，且标题由 DSH 自动追加「 (N)」序号。
+    // 所以用「同工作区 + 同一标题基名」聚类成一条链：无序号者为母会话，带序号者为分叉。
+    function titleBase(value) {
+      return String(value || '')
+        .replace(/\s*[（(]\s*\d{1,3}\s*[)）]\s*$/, '')
+        .trim()
+    }
+
+    function titleOrdinal(value) {
+      const m = String(value || '').match(/[（(]\s*(\d{1,3})\s*[)）]\s*$/)
+      return m ? Number(m[1]) : 0
+    }
+
+    function computeLineage(list) {
+      const buckets = new Map()
+      ;(list || []).forEach((s) => {
+        if (!s || !s.id) return
+        const base = titleBase(s.title) || s.id
+        const key = (s.workspaceId || '') + '|' + base
+        if (!buckets.has(key)) buckets.set(key, [])
+        buckets.get(key).push(s)
+      })
+      const parentOf = new Map()
+      const childrenOf = new Map()
+      const rootOf = new Map()
+      const chainSize = new Map()
+      buckets.forEach((group) => {
+        const ordered = group.slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+        // 根要选「还活着的那条」：历史分叉多半被归档了，若拿归档的当根，
+        // 整条链的归属会跟着落到「未分组/归档」，活跃的分叉反而看不见。
+        const alive = group.filter((s) => !s.archived)
+        const pool0 = alive.length ? alive : ordered
+        const withOrd0 = pool0.filter((s) => titleOrdinal(s.title) === 0)
+        const root = (withOrd0.length ? withOrd0 : pool0)[0] || ordered[0]
+        // DSH 的 fork 会在身份里留 isSeeded / inheritedEventCount；没有任何 fork 信号时
+        // 才把同名的独立会话视为同一条链。
+        const signal = group.some((s) => s.seeded === true || (s.inherited || 0) > 0 || titleOrdinal(s.title) > 0)
+        if (!signal) {
+          group.forEach((s) => rootOf.set(s.id, s.id))
+          return
+        }
+        const kids = group.filter((s) => s.id !== root.id)
+        if (!kids.length) {
+          group.forEach((s) => rootOf.set(s.id, s.id))
+          return
+        }
+        kids.sort((a, b) => {
+          const da = a.seeded === true || (a.inherited || 0) > 0 ? 0 : 1
+          const db = b.seeded === true || (b.inherited || 0) > 0 ? 0 : 1
+          return da - db || titleOrdinal(a.title) - titleOrdinal(b.title) || (a.createdAt || 0) - (b.createdAt || 0)
+        })
+        childrenOf.set(root.id, kids)
+        chainSize.set(root.id, kids.length + 1)
+        rootOf.set(root.id, root.id)
+        kids.forEach((s) => {
+          rootOf.set(s.id, root.id)
+          parentOf.set(s.id, root.id)
+        })
+      })
+      return { parentOf, childrenOf, rootOf, chainSize }
+    }
+
+    function SessionRow({ session, onOpen, onMenu, color, currentId, onDropTo, depth, kidCount, forkOpen, onToggleFork, isFork }) {
       const [pos, setPos] = React.useState(null)
       const [dragging, setDragging] = React.useState(false)
       const isCurrent = currentId ? session.id === currentId : session.id === (lastOpenedId || '')
@@ -986,13 +1055,21 @@ window.__ModuleLoader__.load({
 
       const st = statusOf(session.id)
       const title = st ? st.label + ' · ' + (session.title || session.id) : session.title || session.id
+      const indent = Math.max(0, depth || 0)
       return h(
         'div',
         {
-          className: 'sg2-row sg2-sess' + (isCurrent ? ' sg2-cur' : '') + (dragging ? ' sg2-drag' : '') + (pos === 'before' ? ' sg2-before' : pos === 'after' ? ' sg2-after' : ''),
+          className: 'sg2-row sg2-sess' + (isCurrent ? ' sg2-cur' : '') + (dragging ? ' sg2-drag' : '') + (pos === 'before' ? ' sg2-before' : pos === 'after' ? ' sg2-after' : '') + (indent > 0 ? ' sg2-fork' : ''),
           draggable: true,
           title: title,
-          style: color ? { background: color, color: textOn(color), boxShadow: 'inset 2px 0 0 rgba(0,0,0,.28)' } : undefined,
+          style:
+            indent > 0 || color
+              ? Object.assign(
+                  {},
+                  indent > 0 ? { marginLeft: indent * 14 + 'px' } : null,
+                  color ? { background: color, color: textOn(color), boxShadow: 'inset 2px 0 0 rgba(0,0,0,.28)' } : null
+                )
+              : undefined,
           onClick: (e) => {
             if (e) {
               e.preventDefault()
@@ -1029,14 +1106,26 @@ window.__ModuleLoader__.load({
             clear()
           }
         },
-        h('span', { className: 'sg2-caret sg2-hidden' }, '·'),
+        kidCount > 0
+          ? h('span', {
+              className: 'sg2-caret sg2-fork-toggle',
+              title: forkOpen ? '收起 ' + kidCount + ' 个分叉' : '展开 ' + kidCount + ' 个分叉',
+              onClick: (e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                if (onToggleFork) onToggleFork(session.id)
+              }
+            }, forkOpen ? '▾' : '▸')
+          : isFork
+            ? h('span', { className: 'sg2-caret sg2-forkmark', title: '分叉自同一母会话' }, '└')
+            : h('span', { className: 'sg2-caret sg2-hidden' }, '·'),
         st ? h('span', { className: 'sg2-dot', title: st.label, style: { background: st.color, borderColor: st.color } }) : null,
         h('span', { className: 'sg2-name' }, text(session.title || session.id, 80)),
         h('span', { className: 'sg2-time' }, relTime(session.updatedAt))
       )
     }
 
-    function GroupRow({ group, depth, tree, sessionsOf, config, actions, openSession, currentId, onMenu, onSessionMenu, editReq }) {
+    function GroupRow({ group, depth, tree, rowsOf, config, actions, openSession, currentId, onMenu, onSessionMenu, editReq, forkOpen, onToggleFork }) {
       const [editing, setEditing] = React.useState(false)
       const [draft, setDraft] = React.useState(group.name)
       const [over, setOver] = React.useState(false)
@@ -1056,7 +1145,9 @@ window.__ModuleLoader__.load({
       }
 
       const kids = tree.get(group.id) || []
-      const sessions = sessionsOf(group.id)
+      const allRows = rowsOf(group.id)
+      const sessionCount = allRows.length
+      const rows = allRows.filter((r) => (r.ancestors || []).every((a) => (forkOpen || {})[a]))
       const closed = config.groups.filter((g) => g.id === group.id)[0]
       const on = closed ? !closed.collapsed : true
 
@@ -1181,7 +1272,7 @@ window.__ModuleLoader__.load({
               setEditing(true)
             }
           }, '✎'),
-          h('span', { className: 'sg2-count' }, String(sessions.length)),
+          h('span', { className: 'sg2-count' }, String(sessionCount)),
           h('span', {
             className: 'sg2-more',
             title: '更多操作（右键同款菜单）',
@@ -1192,13 +1283,18 @@ window.__ModuleLoader__.load({
           }, '⋯')
         ),
         on
-          ? sessions.map((s) =>
+          ? rows.map((row) =>
               h(SessionRow, {
-                key: s.id,
-                session: s,
-                color: config.sessionColors[s.id],
+                key: row.session.id,
+                session: row.session,
+                depth: row.depth,
+                kidCount: row.kidCount,
+                forkOpen: !!forkOpen[row.session.id],
+                onToggleFork,
+                isFork: row.isFork,
+                color: config.sessionColors[row.session.id],
                 currentId,
-                onDropTo: (pos, fromId) => actions.moveSession(fromId || s.id, group.id, s.id, pos),
+                onDropTo: (pos, fromId) => actions.moveSession(fromId || row.session.id, group.id, row.session.id, pos),
                 onOpen: openSession,
                 onMenu: onSessionMenu
               })
@@ -1211,14 +1307,16 @@ window.__ModuleLoader__.load({
                 group: g,
                 depth: depth + 1,
                 tree,
-                sessionsOf,
+                rowsOf,
                 config,
                 actions,
                 openSession,
                 currentId,
                 onMenu,
                 onSessionMenu,
-                editReq
+                editReq,
+                forkOpen,
+                onToggleFork
               })
             )
           : null
@@ -1428,6 +1526,11 @@ window.__ModuleLoader__.load({
       const [poolOver, setPoolOver] = React.useState(false)
       const [archOver, setArchOver] = React.useState(false)
       const [lastOpen, setLastOpen] = React.useState(lastOpenedId)
+      // 分叉默认收起：组头/行上显示「+N」，点开才递归展开（像文件夹）。
+      const [forkOpen, setForkOpen] = React.useState({})
+      const toggleFork = React.useCallback((sid) => {
+        setForkOpen((prev) => Object.assign({}, prev, { [sid]: !prev[sid] }))
+      }, [])
       const [, bumpLive] = React.useState(0)
       // 「超过一周没活动 → 自动归档」：只在每次页面加载（≈ DSH 启动）时校验一次。
       const [autoNotice, setAutoNotice] = React.useState(null)
@@ -1456,6 +1559,23 @@ window.__ModuleLoader__.load({
         if (loaded.current) return
         loaded.current = true
         load(false)
+      }, [load])
+
+      React.useEffect(() => {
+        // 官方界面里 fork / 新建的会话不会通知插件，所以周期性拉一次清单（可见时才拉，避免后台空转）。
+        const tick = () => {
+          if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') return
+          load(false)
+        }
+        const timer = window.setInterval(tick, 20000)
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') load(false)
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => {
+          window.clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+        }
       }, [load])
 
       React.useEffect(() => {
@@ -1550,13 +1670,74 @@ window.__ModuleLoader__.load({
         [config]
       )
 
-      const sessionsOf = React.useCallback(
+      // 血缘要覆盖已归档会话：否则组里历史分叉会各自变成「根」，显示成一排平铺的孤儿。
+      const lineage = React.useMemo(() => computeLineage(sessions), [sessions])
+
+      /**
+       * 会话归属：先看它自己有没有被拖进某个分组；没被拖过就顺着 fork 血缘往上找
+       * —— 母会话在哪个组，分叉就跟着在哪个组（用户要求的「分叉回到母会话的组里」）。
+       */
+      const groupIdOfSession = React.useCallback(
+        (sid) => {
+          let cur = sid
+          let guard = 0
+          while (cur && guard < 30) {
+            guard += 1
+            const g = groupOf(cur)
+            if (g) return g.id
+            cur = lineage.parentOf.get(cur) || null
+          }
+          return null
+        },
+        [groupOf, lineage]
+      )
+
+      /**
+       * 组内行 = 直接拖进来的会话 + 这些会话的分叉（以及分叉的分叉）。
+       * 每行带 depth 与祖先链，配合 forkOpen 做「点开才递归展开」。
+       */
+      const rowsOf = React.useCallback(
         (gid) => {
           const g = config.groups.filter((x) => x.id === gid)[0]
           if (!g) return []
-          return g.sessionIds.map((sid) => byId.get(sid)).filter(Boolean)
+          const direct = new Set(g.sessionIds)
+          const extra = live.filter((s) => groupIdOfSession(s.id) === gid).map((s) => s.id)
+          const members = new Set(direct)
+          extra.forEach((sid) => members.add(sid))
+          const roots = []
+          members.forEach((sid) => {
+            const p = lineage.parentOf.get(sid)
+            if (!p || !members.has(p)) roots.push(sid)
+          })
+          roots.sort((a, b) => {
+            const ia = g.sessionIds.indexOf(a)
+            const ib = g.sessionIds.indexOf(b)
+            if (ia >= 0 && ib >= 0) return ia - ib
+            if (ia >= 0) return -1
+            if (ib >= 0) return 1
+            const sa = byId.get(a)
+            const sb = byId.get(b)
+            return (sb && sb.updatedAt ? sb.updatedAt : 0) - (sa && sa.updatedAt ? sa.updatedAt : 0)
+          })
+          const rows = []
+          const seen = new Set()
+          const add = (sid, depth, isFork, ancestors) => {
+            const s = byId.get(sid)
+            if (!s || s.archived || seen.has(sid)) return
+            seen.add(sid)
+            const kids = (lineage.childrenOf.get(sid) || [])
+              .filter((k) => {
+                const own = groupOf(k.id)
+                return !own || own.id === gid
+              })
+              .map((k) => k.id)
+            rows.push({ session: s, depth, kidCount: kids.length, isFork, ancestors })
+            kids.forEach((k) => add(k, depth + 1, true, ancestors.concat(sid)))
+          }
+          roots.forEach((sid) => add(sid, 0, !!lineage.parentOf.get(sid), []))
+          return rows
         },
-        [config, byId]
+        [config, live, byId, lineage, groupIdOfSession, groupOf]
       )
 
       const groupTree = React.useMemo(() => {
@@ -1571,12 +1752,10 @@ window.__ModuleLoader__.load({
       }, [config])
 
       const poolSessions = React.useMemo(() => {
-        // 「未分组」必须是派生结果：所有还活着的会话里，没有被任何分组收走的都算。
+        // 「未分组」必须是派生结果：所有还活着的会话里，没有被任何分组收走（含 fork 归属）的都算。
         // 以前直接用持久化的 config.pool，那是一份快照，新开的会话永远进不来（只会显示旧的几条）。
-        const grouped = new Set()
-        config.groups.forEach((g) => g.sessionIds.forEach((sid) => grouped.add(sid)))
         const skip = autoSkipRef.current
-        const rest = live.filter((s) => !grouped.has(s.id) && !autoArchivedSet.has(s.id) && !skip.has(s.id))
+        const rest = live.filter((s) => !groupIdOfSession(s.id) && !autoArchivedSet.has(s.id) && !skip.has(s.id))
         // 持久化的 pool 只当作「手动排序提示」：在里面的按原顺序，其余按最近更新排。
         const rank = new Map()
         config.pool.forEach((sid, i) => rank.set(sid, i))
@@ -1586,7 +1765,32 @@ window.__ModuleLoader__.load({
           if (ra !== rb) return ra - rb
           return (b.updatedAt || 0) - (a.updatedAt || 0)
         })
-      }, [config, live, byId, autoArchivedSet])
+      }, [config, live, byId, autoArchivedSet, groupIdOfSession])
+
+      // 未分组区同样按 fork 血缘成树：母会话打头，分叉挂在它下面，可点开/收起。
+      const poolRows = React.useMemo(() => {
+        const members = new Set(poolSessions.map((s) => s.id))
+        const roots = poolSessions.filter((s) => {
+          const p = lineage.parentOf.get(s.id)
+          return !p || !members.has(p)
+        })
+        const rows = []
+        const seen = new Set()
+        const add = (sid, depth, isFork, ancestors) => {
+          const s = byId.get(sid)
+          if (!s || seen.has(sid)) return
+          seen.add(sid)
+          const kids = (lineage.childrenOf.get(sid) || []).filter((k) => members.has(k.id)).map((k) => k.id)
+          rows.push({ session: s, depth, kidCount: kids.length, isFork, ancestors })
+          kids.forEach((k) => add(k, depth + 1, true, ancestors.concat(sid)))
+        }
+        roots.forEach((s) => add(s.id, 0, !!lineage.parentOf.get(s.id), []))
+        // 兜底：没被任何根覆盖到的会话仍按平铺显示，绝不静默丢行。
+        poolSessions.forEach((s) => {
+          if (!seen.has(s.id)) add(s.id, 0, false, [])
+        })
+        return rows
+      }, [poolSessions, lineage, byId])
 
       /**
        * 启动时的一次性校验：
@@ -1876,7 +2080,7 @@ window.__ModuleLoader__.load({
         const g0 = config.groups.filter((g) => g.id === gid)[0] || {}
         const items = [
           { icon: '＋', label: '新建会话到此分组', run: () => {
-            const members = sessionsOf(gid)
+            const members = rowsOf(gid).map((r) => r.session)
             const fallback = (byId.get(lastOpen) || {}).workspaceId
             const workspaceId = (members[0] || {}).workspaceId || fallback
             const known = new Set(sessions.map((s) => s.id))
@@ -1895,7 +2099,7 @@ window.__ModuleLoader__.load({
         ].filter(Boolean)
         setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
         return false
-      }, [config, actions, sessions, sessionsOf, byId, lastOpen, load])
+      }, [config, actions, sessions, rowsOf, byId, lastOpen, load])
 
       const head = h(
         'div',
@@ -1995,14 +2199,16 @@ window.__ModuleLoader__.load({
                   group: g,
                   depth: 0,
                   tree: groupTree,
-                  sessionsOf,
+                  rowsOf,
                   config,
                   actions,
                   openSession: open,
                   currentId: lastOpen,
                   onMenu: openGroupMenu,
                   onSessionMenu: openMenu,
-                  editReq
+                  editReq,
+                  forkOpen,
+                  onToggleFork: toggleFork
                 })
               ),
           !query && (groupTree.get('') || []).length === 0
@@ -2052,17 +2258,24 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'sg2-count' }, String(poolSessions.length))
                 ),
                 config.poolOpen
-                  ? poolSessions.map((s) =>
-                      h(SessionRow, {
-                        key: 'p:' + s.id,
-                        session: s,
-                        color: config.sessionColors[s.id],
-                        currentId: lastOpen,
-                        onDropTo: (pos, fromId) => actions.moveSession(fromId || s.id, null, s.id, pos),
-                        onOpen: open,
-                        onMenu: openMenu
-                      })
-                    )
+                  ? poolRows
+                      .filter((r) => (r.ancestors || []).every((a) => forkOpen[a]))
+                      .map((row) =>
+                        h(SessionRow, {
+                          key: 'p:' + row.session.id,
+                          session: row.session,
+                          depth: row.depth,
+                          kidCount: row.kidCount,
+                          forkOpen: !!forkOpen[row.session.id],
+                          onToggleFork: toggleFork,
+                          isFork: row.isFork,
+                          color: config.sessionColors[row.session.id],
+                          currentId: lastOpen,
+                          onDropTo: (pos, fromId) => actions.moveSession(fromId || row.session.id, null, row.session.id, pos),
+                          onOpen: open,
+                          onMenu: openMenu
+                        })
+                      )
                   : null
               )
             : null,

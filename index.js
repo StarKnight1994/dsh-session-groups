@@ -155,6 +155,10 @@ function pickSession(id, doc) {
     running: Boolean(sessionStats && sessionStats.openStep),
     // 等待回答：用户问题仍处于 active
     waitingAnswer: questions.length > 0,
+    // 分叉（fork）：DSH 的普通 fork 不写 parentSessionId，只在身份里留 isSeeded 与继承事件数。
+    // 客户端据此 + 标题里的「(N)」后缀推断血缘，把分叉和母会话归到同一组。
+    seeded: identity.isSeeded === true,
+    inherited: num(identity.inheritedEventCount),
   }
 }
 
@@ -235,6 +239,8 @@ async function buildSessions(force) {
         indexed: Boolean(base),
         running: Boolean(base && base.running),
         waitingAnswer: Boolean(base && base.waitingAnswer),
+        seeded: Boolean(base && base.seeded),
+        inherited: (base && base.inherited) || 0,
       })
     }
   }
@@ -258,6 +264,8 @@ async function buildSessions(force) {
       indexed: true,
       running: Boolean(s.running),
       waitingAnswer: Boolean(s.waitingAnswer),
+      seeded: Boolean(s.seeded),
+      inherited: s.inherited || 0,
     })
   }
 
