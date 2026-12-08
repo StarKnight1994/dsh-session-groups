@@ -20,13 +20,25 @@ window.__ModuleLoader__.load({
     const ACCENT_SOFT = 'rgba(79,110,247,.16)'
     const DRAG_TYPE = 'application/x-dsh-session'
     const DRAG_TYPE_GROUP = 'application/x-dsh-group'
-    const inject = ['slots', 'layout', 'uiWorkspace', 'sessions']
+    const inject = ['slots', 'layout', 'uiWorkspace', 'sessions', 'uiSession']
 
     const SWATCHES = ['#4f6ef7', '#2fb67c', '#e0a33a', '#e2726e', '#a77bf3', '#3aa6c9', '#8a94a6']
 
     let serviceCtx = null
     let lastOpenedId = ''
     let pendingEditId = null
+
+    // 服务可能在插件 apply 之后才注册，所以 direct 属性取不到时退回 ctx.get(name)。
+    function serviceOf(name) {
+      if (!serviceCtx) return null
+      try {
+        const direct = serviceCtx[name]
+        if (direct) return direct
+        return typeof serviceCtx.get === 'function' ? serviceCtx.get(name) || null : null
+      } catch (err) {
+        return null
+      }
+    }
 
     /* ------------------------------------------------------------ utils */
 
@@ -129,7 +141,8 @@ window.__ModuleLoader__.load({
         autoArchived: [],
         poolColor: '',
         archivedColor: '',
-        recentColors: []
+        recentColors: [],
+        seenAt: {}
       }
       const src = raw && typeof raw === 'object' ? raw : {}
       const out = Object.assign(base, {})
@@ -215,6 +228,18 @@ window.__ModuleLoader__.load({
         if (c && recent.indexOf(c) < 0) recent.push(c)
       }
       out.recentColors = recent
+      // 每个会话「最后一次被打开查看」的时间戳：用来补官方 completionUnread 的盲区
+      // （浏览器关着/切走时跑完的会话，官方永远不会置 unread）。
+      const seenAt = {}
+      const ssrc = src.seenAt && typeof src.seenAt === 'object' ? src.seenAt : {}
+      const keys = Object.keys(ssrc)
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = String(keys[i] || '').slice(0, 80)
+        const v = Number(ssrc[keys[i]])
+        if (!k || !Number.isFinite(v) || v <= 0) continue
+        seenAt[k] = v
+      }
+      out.seenAt = seenAt
       return out
     }
 
@@ -330,9 +355,42 @@ window.__ModuleLoader__.load({
       }, 120)
     }
 
+    // 打开会话 = 已查看：记录时间戳并清掉本地「未读完成」标记。
+    const seenQueue = {}
+    let seenTimer = null
+    function markSeen(id) {
+      if (!id) return
+      seenQueue[id] = Date.now()
+      if (seenTimer) return
+      seenTimer = setTimeout(() => {
+        seenTimer = null
+        try {
+          const base = normalizeConfig(readStore())
+          const seenAt = Object.assign({}, base.seenAt)
+          Object.keys(seenQueue).forEach((k) => {
+            seenAt[k] = seenQueue[k]
+            delete seenQueue[k]
+          })
+          // 控制体积：只清理「已不在列表里且超过 30 天」的记录，绝不按数量删
+          // （删掉 seen 记录会让老会话重新变成「未读」，凭空多出一片绿点）。
+          const cutoff = Date.now() - 30 * 24 * 3600 * 1000
+          if (sessionIndex.size) {
+            Object.keys(seenAt).forEach((k) => {
+              if (seenAt[k] < cutoff && !sessionIndex.has(k)) delete seenAt[k]
+            })
+          }
+          writeStore(Object.assign(base, { seenAt }))
+        } catch (err) {
+          console.warn('[session-groups] markSeen failed', err)
+        }
+      }, 400)
+    }
+
+    // 会话索引：statusOf 需要看 updatedAt / 轮次，这些只有列表里有。
+    const sessionIndex = new Map()
+
     let storeState = null
     const storeListeners = new Set()
-
     function readStore() {
       if (!storeState) storeState = loadConfig()
       return storeState
@@ -437,26 +495,32 @@ window.__ModuleLoader__.load({
     // 客户端实时源：sessions.list 快照里每行自带 running（与官方侧栏同一个真源），
     // uiSession.sessionStatus 再补 pendingInteraction。Host 的 /live-status 只作兜底。
     let liveClient = {}
+    let mainViewId = null
 
     function pendingKind(pi) {
       if (!pi) return null
       const k = String(pi.kind || pi.type || pi.source || 'question')
       if (k === 'approval') return 'approval'
       if (k === 'plan-review' || k === 'plan') return 'plan-review'
+      // 计划评审是 PendingQuestion 的一种：带 review 字段（review.plan 是计划正文）
+      if (pi.review) return 'plan-review'
       return 'question'
     }
 
     function readLiveStatus() {
       const out = {}
+      mainViewId = null
       try {
-        const svc = serviceCtx && serviceCtx.sessions
+        const svc = serviceOf('sessions')
         const raw = svc && svc.list
         const list = raw && typeof raw.getSnapshot === 'function' ? raw.getSnapshot() : raw
         if (list && list.byId) {
           const ids = Array.isArray(list.ids) && list.ids.length ? list.ids : Object.keys(list.byId)
           for (let i = 0; i < ids.length; i += 1) {
             const row = list.byId[ids[i]]
-            if (row && row.running) out[ids[i]] = { running: true }
+            if (!row) continue
+            if (((row.retainedBy || {}).mainView || 0) > 0) mainViewId = ids[i]
+            if (row.running) out[ids[i]] = { running: true }
           }
         } else if (Array.isArray(list)) {
           for (let i = 0; i < list.length; i += 1) {
@@ -468,7 +532,7 @@ window.__ModuleLoader__.load({
         /* 旧版本可能没有 sessions.list 快照，忽略 */
       }
       try {
-        const ui = serviceCtx && serviceCtx.uiSession
+        const ui = serviceOf('uiSession')
         const rawStatus = ui && ui.sessionStatus
         const snap = rawStatus && typeof rawStatus.getSnapshot === 'function' ? rawStatus.getSnapshot() : rawStatus
         if (snap && typeof snap.forEach === 'function') {
@@ -501,7 +565,18 @@ window.__ModuleLoader__.load({
     }
 
     function statusOf(id) {
-      return sessionStatusOf(liveClient[id], liveMap[id])
+      const live = sessionStatusOf(liveClient[id], liveMap[id])
+      if (live) return live
+      // 兜底「未读完成」：官方 completionUnread 只覆盖「本页看着它从跑到停」，
+      // 页面关着/切走期间跑完的会漏。用 updatedAt 与本地 lastSeen 比较补上。
+      const rec = sessionIndex.get(id)
+      if (!rec || rec.archived) return null
+      if (id === mainViewId) return null // 正在看的会话不算「未查看」
+      const hasContent = (rec.turns || 0) > 0 || !!rec.lastPromptAt
+      if (!hasContent) return null
+      const seen = ((readStore() || {}).seenAt || {})[id] || 0
+      if ((rec.updatedAt || 0) > seen) return { color: DOT.done, label: '有新结果（未查看）' }
+      return null
     }
 
     function isSessionDrag(e) {
@@ -578,7 +653,7 @@ window.__ModuleLoader__.load({
       }
       let knownClient = new Set()
       try {
-        const list = serviceCtx && serviceCtx.sessions && serviceCtx.sessions.list
+        const list = (serviceOf('sessions') || {}).list
         const snap = list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
         if (snap && Array.isArray(snap.ids)) knownClient = new Set(snap.ids)
       } catch (err) {
@@ -604,7 +679,7 @@ window.__ModuleLoader__.load({
         return null
       }
       try {
-        const list = serviceCtx && serviceCtx.sessions && serviceCtx.sessions.list
+        const list = (serviceOf('sessions') || {}).list
         const snap = list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
         const ids = snap && Array.isArray(snap.ids) ? snap.ids : []
         for (const id of ids) {
@@ -651,6 +726,7 @@ window.__ModuleLoader__.load({
       if (tryCall('openSession') || tryCall('open')) {
         lastOpenedId = id
         lastOpenedTs = Date.now()
+        markSeen(id)
         // 打开即视为「已查看」：官方会在该会话成为 mainView 后自行清 completionUnread，
         // 这里先乐观清一次，避免绿灯在刷新间隔里多亮几秒。
         const cur = liveClient[id]
@@ -1600,13 +1676,13 @@ window.__ModuleLoader__.load({
         }
         const disposers = []
         try {
-          const svc = serviceCtx && serviceCtx.sessions
+          const svc = serviceOf('sessions')
           if (svc && svc.list && svc.list.subscribe) disposers.push(svc.list.subscribe(refreshClient))
         } catch (err) {
           /* ignore */
         }
         try {
-          const ui = serviceCtx && serviceCtx.uiSession
+          const ui = serviceOf('uiSession')
           if (ui && ui.sessionStatus && ui.sessionStatus.subscribe) disposers.push(ui.sessionStatus.subscribe(refreshClient))
         } catch (err) {
           /* ignore */
@@ -1661,6 +1737,32 @@ window.__ModuleLoader__.load({
         fn(next)
         writeStore(next)
       }, [])
+
+      // 会话索引供 statusOf 使用（updatedAt / 轮次只存在于列表里）
+      React.useEffect(() => {
+        sessionIndex.clear()
+        for (let i = 0; i < sessions.length; i += 1) if (sessions[i] && sessions[i].id) sessionIndex.set(sessions[i].id, sessions[i])
+      }, [sessions])
+
+      // 首次启用兜底状态灯：只把「3 小时以前就结束」的会话记为已看过，
+      // 近期（3h 内）结束的保持未读 → 首次装上就能看到刚刚跑完但没看的会话。
+      const SEED_LOOKBACK = 3 * 3600 * 1000
+      React.useEffect(() => {
+        if (!sessions.length) return
+        const cur = readStore()
+        if (cur && Object.keys(cur.seenAt || {}).length) return
+        const now = Date.now()
+        const seeded = {}
+        for (let i = 0; i < sessions.length; i += 1) {
+          const s = sessions[i]
+          if (!s || !s.id) continue
+          const upd = s.updatedAt || now
+          seeded[s.id] = upd < now - SEED_LOOKBACK ? upd : now - SEED_LOOKBACK
+        }
+        patch((c) => {
+          c.seenAt = Object.assign({}, c.seenAt, seeded)
+        })
+      }, [sessions.length])
 
       const groupOf = React.useCallback(
         (sid) => {

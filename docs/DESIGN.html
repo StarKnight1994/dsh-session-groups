@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>DSH 会话分组插件 · 设计说明</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#161a21; --panel2:#1b2028; --line:#2a313c;
+    --fg:#e6e9ef; --dim:#9aa4b2; --dim2:#6f7886;
+    --blue:#4f6ef7; --yellow:#e0a44a; --green:#3fb97a; --red:#e5534b;
+    --mono:ui-monospace, "Cascadia Code", Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light){
+    :root{--bg:#f7f8fa;--panel:#fff;--panel2:#f1f3f6;--line:#e2e6ec;--fg:#1c2129;--dim:#5b6472;--dim2:#8a929e;}
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.75 "Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+  .wrap{max-width:960px;margin:0 auto;padding:48px 28px 96px}
+  header{border-bottom:1px solid var(--line);padding-bottom:22px;margin-bottom:34px}
+  h1{font-size:28px;margin:0 0 10px;letter-spacing:.5px}
+  .sub{color:var(--dim);font-size:14px}
+  h2{font-size:20px;margin:46px 0 14px;padding-left:11px;border-left:3px solid var(--blue)}
+  h3{font-size:16px;margin:26px 0 10px;color:var(--fg)}
+  p{margin:10px 0}
+  ul,ol{margin:10px 0;padding-left:22px}
+  li{margin:5px 0}
+  code{font-family:var(--mono);font-size:12.5px;background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:1px 5px}
+  pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:14px 16px;overflow:auto;font-family:var(--mono);font-size:12.5px;line-height:1.65}
+  pre code{background:none;border:0;padding:0}
+  table{width:100%;border-collapse:collapse;margin:14px 0;font-size:13.5px}
+  th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+  th{background:var(--panel2);font-weight:600;color:var(--dim)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin:16px 0}
+  .note{border-left:3px solid var(--yellow);background:var(--panel);padding:10px 14px;border-radius:0 8px 8px 0;margin:14px 0;color:var(--dim)}
+  .kbd{font-family:var(--mono);font-size:12px;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 5px;background:var(--panel2)}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:1px}
+  .b{background:var(--blue)} .y{background:var(--yellow)} .g{background:var(--green)}
+  .toc{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 22px;columns:2;column-gap:34px;font-size:14px}
+  .toc a{color:var(--dim);text-decoration:none}
+  .toc a:hover{color:var(--blue)}
+  .tag{display:inline-block;font-size:11.5px;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--dim);margin-left:6px}
+  footer{margin-top:60px;padding-top:18px;border-top:1px solid var(--line);color:var(--dim2);font-size:12.5px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>DSH 会话分组插件 · 设计说明</h1>
+  <div class="sub">dsh-session-groups &nbsp;·&nbsp; 版本 v1.10.0 &nbsp;·&nbsp; 更新 2026-12-08 &nbsp;·&nbsp; 仓库 <code>StarKnight1994/dsh-session-groups</code></div>
+</header>
+
+<div class="toc">
+  <a href="#goal">1. 需求与边界</a><br/>
+  <a href="#why">2. 为什么做成插件</a><br/>
+  <a href="#arch">3. 总体架构</a><br/>
+  <a href="#data">4. 数据来源</a><br/>
+  <a href="#model">5. 数据模型</a><br/>
+  <a href="#takeover">6. 左栏接管方式</a><br/>
+  <a href="#fork">7. 分组与分叉链</a><br/>
+  <a href="#status">8. 状态灯</a><br/>
+  <a href="#interact">9. 交互</a><br/>
+  <a href="#persist">10. 持久化与迁移</a><br/>
+  <a href="#limits">11. 已知边界</a><br/>
+  <a href="#versions">12. 版本历史</a><br/>
+  <a href="#debug">13. 排障手册</a><br/>
+  <a href="#files">14. 文件与路由清单</a>
+</div>
+
+<h2 id="goal">1. 需求与边界</h2>
+
+<h3>1.1 原始需求</h3>
+<ul>
+  <li>工作区里只有 <code>Resource</code> 是真正常用的，会话很多，需要按自己的逻辑分组管理。</li>
+  <li>分组<strong>只作用于界面</strong>：不移动、不改名、不删除任何文件夹和会话文件。</li>
+  <li>行为参照 PS 的「图层文件夹」：把几个图层塞进一个组，只是方便查看与批量操作。</li>
+  <li>现代的目录树视图要保留 → <strong>默认仍是官方视图</strong>，点按钮才切到分组视图，选择持久化。</li>
+</ul>
+
+<h3>1.2 后续叠加的需求（按提出顺序）</h3>
+<table>
+  <tr><th>需求</th><th>落地形态</th></tr>
+  <tr><td>停靠在左栏，与官方列表同一位置</td><td><code>shell.overlay</code> 覆盖官方 <code>regionArea</code>，官方列表整体隐藏</td></tr>
+  <tr><td>排版、字号、hover、选中态要「像官方的」</td><td>行高 27px / 12.5px 字号 / <code>color-mix</code> 取 currentColor 做 hover 与选中</td></tr>
+  <tr><td>纯插件，不许改 DSH 官方包</td><td>放弃 patch <code>app.asar</code> 的方案，全部走插件 API</td></tr>
+  <tr><td>组头整行可折叠、会话可拖动排序</td><td>HTML5 拖拽 + 3px 插入线 + <code>moveSession()</code></td></tr>
+  <tr><td>标题行与官方合并</td><td>headbar 覆盖在官方标题行左侧，「搜索 / 新建」与官方标题同居一行</td></tr>
+  <tr><td>填充色、最近 9 色、右键菜单</td><td>原生 <code>input[type=color]</code> + 预设色；全局 recentColors</td></tr>
+  <tr><td>三态状态灯（圆点）</td><td>蓝=运行中、黄=等待审批/回答、绿=已完成未查看</td></tr>
+  <tr><td>分叉会话跟随母会话归组 + 树状递归</td><td>projcache <code>identity.isSeeded</code> + 标题序号聚链，组内缩进渲染</td></tr>
+</table>
+
+<h3>1.3 非目标</h3>
+<ul>
+  <li>不修改 DSH 官方包、不写 <code>app.asar</code>、不替换官方 <code>uiWorkspace</code> 服务。</li>
+  <li>不移动会话存储文件，不改会话标题/归档状态（除非用户在本插件里显式操作）。</li>
+  <li>不做多设备同步（配置只在本机 DSH_HOME 与浏览器 localStorage）。</li>
+</ul>
+
+<h2 id="why">2. 为什么做成插件</h2>
+
+<div class="card">
+  <p><strong>官方侧没有扩展点。</strong>会话列表在 <code>dsh-client-ui-workspace</code> 里，<code>groupBy</code> 只有三种硬编码值：<code>workspace</code> / <code>workspace-tree</code> / <code>flat</code>，<code>ViewOptionsMenu</code> 也是写死的三项；<code>sidebar.workspaces</code> 这个 slot 是 <em>single</em>，被官方 <code>WorkspaceBrowser</code> 独占，插件拿不到。</p>
+  <p><strong>官方包不可写。</strong><code>app.asar</code> 是 Electron 打包产物，运行时被占用、且升级即被覆盖。早期试过「解包 → 改一行 → 重新打包」，验证过行不通（改动不落地，且下次升级丢失），已放弃。</p>
+  <p><strong>可行的两条路：</strong>① 在 <code>shell.overlay</code> 里画一块面板，覆盖在官方左栏之上；② 改官方 <code>lib/client.js</code>。用户明确选 ①，所以整个实现里没有任何一行改动 DSH 官方文件。</p>
+</div>
+
+<h2 id="arch">3. 总体架构</h2>
+
+<table>
+  <tr><th>层</th><th>文件</th><th>职责</th></tr>
+  <tr><td>Host</td><td><code>index.js</code>（Cordis 插件，<code>inject: ['webServer']</code>）</td><td>只读扫描 <code>~/.dsh/storages</code>，在 DSH Web 同源注册 <code>/session-groups-api/*</code>；镜像分组配置；生成带 launch token 的地址</td></tr>
+  <tr><td>Client</td><td><code>client.js</code>（<code>window.__ModuleLoader__.load</code>，无构建）</td><td>注册 <code>shell.overlay</code> 面板，渲染分组树；读官方服务；localStorage + Host 双写配置</td></tr>
+</table>
+
+<h3>3.1 Host 路由</h3>
+<table>
+  <tr><th>路由</th><th>方法</th><th>说明</th></tr>
+  <tr><td><code>/session-groups-api/health</code></td><td>GET</td><td>探活；返回服务是否可用</td></tr>
+  <tr><td><code>/session-groups-api/sessions</code></td><td>GET</td><td>会话清单（<code>?force=1</code> 跳缓存）；含 title/cwd/workspaceId/turns/createdAt/updatedAt/archived/pinned/goal/subagentLabel/seeded/inherited</td></tr>
+  <tr><td><code>/session-groups-api/live-status</code></td><td>GET</td><td>从 projcache 读 <code>openStep</code> → running、<code>userQuestions.questions.active</code> → waitingAnswer（4 秒缓存）</td></tr>
+  <tr><td><code>/session-groups-api/state</code></td><td>GET / POST / DELETE</td><td>分组配置镜像：GET 读、POST 写（带 updatedAt 合并）、DELETE 清空</td></tr>
+  <tr><td><code>/session-groups-api/auth-url</code></td><td>GET</td><td>用 <code>ctx.connection.authenticatedUrl(base)</code> 现算一个带 token 的 GUI 地址</td></tr>
+  <tr><td><code>/session-groups-api/landing</code></td><td>GET</td><td>极简中转页：同源取好自己的 cookie 后跳到 <code>/</code>，避免「冷 cookie 直接 401」</td></tr>
+  <tr><td><code>/session-groups-api/reenter</code></td><td>GET</td><td>303 跳到官方 <code>/</code>，用于从旧端口/旧标签页回来</td></tr>
+</table>
+
+<div class="note">
+  <strong>为什么需要 /auth-url：</strong>DSH Web 的索引页要求一个每次启动随机生成的 launch token（只存在于进程内，不落盘）。端口一变、或者浏览器 cookie 失效，直接开 <code>http://127.0.0.1:&lt;port&gt;/</code> 会看到「dsh web authentication required」。插件与 DSH 同进程，能调到 <code>connection.authenticatedUrl()</code>，于是把「正确的入口」暴露成一条同源 API，桌面 HTML 快捷方式每次都去取新地址。
+</div>
+
+<h2 id="data">4. 数据来源</h2>
+
+<h3>4.1 Host 侧（只读文件）</h3>
+<pre><code>~/.dsh/storages/workspace.json
+  └─ tables.workspaces  →  { "&lt;workspaceId&gt;": { sessionIds: [...], archivedSessionIds: [...], pinnedSessionIds: [...] } }
+     注意：workspace 条目自身没有 id 字段，必须用 Object.entries 取 key；用 Object.values 会全部拿到 undefined。
+
+~/.dsh/storages/session_projcache/sessions/&lt;sessionId&gt;.json
+  ├─ rows.title.val                      会话标题
+  ├─ rows.sessionStats.val.turns         轮数
+  ├─ lastPromptAt                        最近一次提问时间
+  ├─ identity.isSeeded                   DSH fork 出来的会话 = true（继承父会话历史）
+  └─ identity.inheritedEventCount        继承的事件条数
+</code></pre>
+
+<h3>4.2 Client 侧（官方服务）</h3>
+<table>
+  <tr><th>服务</th><th>用途</th><th>注意</th></tr>
+  <tr><td><code>sessions.list</code></td><td>会话列表快照 + 订阅；行上带 <code>running</code></td><td>必须写进 <code>inject</code></td></tr>
+  <tr><td><code>uiSession.sessionStatus</code></td><td><code>Map&lt;SessionId, {running, pendingInteraction, completionUnread}&gt;</code></td><td><strong>必须写进 <code>inject</code></strong>，否则 <code>ctx.uiSession</code> 为 undefined（v1.10.0 修复的根因）</td></tr>
+  <tr><td><code>uiWorkspace</code></td><td><code>openSession / archiveSession / pinSession / unpinSession …</code></td><td>打开会话、归档、置顶都走它，保证与官方行为一致</td></tr>
+  <tr><td><code>schedule</code></td><td>定时任务事实</td><td>仅用于「该会话是否挂了定时任务」的判断</td></tr>
+</table>
+
+<div class="note">
+  <strong>服务访问的写法：</strong>插件注入的 <code>ctx</code> 里，服务既可能挂在命名空间上（<code>ctx.sessions</code>），也可能只通过 <code>ctx.get('sessions')</code> 拿到。统一用 <code>serviceOf(name) → serviceCtx[name] || serviceCtx.get(name)</code>，避免「服务明明在、却读到 undefined」。
+</div>
+
+<h2 id="model">5. 数据模型</h2>
+
+<pre><code>{
+  "version": 5,
+  "mode": "groups",              // "groups" | "official"（官方视图）
+  "searchOpen": false,
+  "archivedOpen": false,         // 已归档分区是否展开
+  "poolOpen": true,              // 未分组分区是否展开
+  "suffixOpen": false,           // 带序号的历史会话是否显示序号
+  "groups": [
+    {
+      "id": "g_xxx",
+      "name": "TK 家居",
+      "parentId": null,          // 支持多层嵌套
+      "order": 0,                // 同级排序
+      "collapsed": false,
+      "color": "#4f6ef7",        // 组头填充色，null = 无
+      "sessionIds": ["session-…", "session-…"]   // 直接成员（不含分叉后代）
+    }
+  ],
+  "pool": [],                    // 未分组会话（显式拖出来的）
+  "sessionColors": {},           // sessionId → color
+  "recentColors": [],            // 全局最近使用的 9 色
+  "autoArchived": []             // 本地「自动归档」标记（官方还没归档的）
+}</code></pre>
+
+<p>分组是<strong>纯视图层</strong>：<code>sessionIds</code> 只是「哪些会话显示在这个组里」，不改变任何会话属性。分叉后代不进 <code>sessionIds</code>（否则一 fork 就污染成员列表），而是在渲染时按血缘动态挂上去。</p>
+
+<h2 id="takeover">6. 左栏接管方式</h2>
+
+<h3>6.1 定位与隐藏</h3>
+<ul>
+  <li>面板用 <code>position: fixed</code> 覆盖官方工作区列表容器 <code>[class*="regionArea"]</code> 的矩形区域。</li>
+  <li>官方列表用 <code>visibility: hidden</code> 隐藏（保留布局高度，避免官方自己折叠/重排）。</li>
+  <li><strong>判定「官方视图是否已关闭」只能看 <code>display: none</code></strong>：如果用 <code>visibility</code> 判断，插件隐藏自己会造成自反馈死循环（v2 踩过）。</li>
+  <li>切回官方：<code>⋯ → 恢复官方工作区列表</code>，<code>mode</code> 写入配置，刷新/重启保持。</li>
+</ul>
+
+<h3>6.2 与官方标题行合并</h3>
+<ul>
+  <li>官方标题行是 <code>div[data-sidebar-workspace-header]</code>，内部有 <code>span[class*="sectionLabel"]</code>（标题文字）、<code>div[class*="searchSlot"]</code>、<code>div[class*="headerActions"]</code>。</li>
+  <li>插件隐藏 <code>sectionLabel</code> 与 <code>searchSlot</code>，其余子元素 <code>display: none</code>；自己的 headbar 覆盖在标题行左侧，「搜索 / 新建」变成官方标题行的一部分。</li>
+  <li>面板 body 从标题行底部开始铺满，直到窗口底部（或「已归档」分区顶部）。</li>
+</ul>
+
+<div class="note">
+  <strong>高度塌陷的坑：</strong>官方 <code>regionArea</code> 在列表为空或被折叠时会变得很矮。早期用 <code>box.bottom</code> 做下边界，结果面板只露 4 行。现在取 <code>bottomLimit = max(box.bottom, innerHeight - 48)</code>，高度 = <code>max(180, min(bottomLimit, innerHeight-48) - bodyTop - 2)</code>。
+</div>
+
+<h2 id="fork">7. 分组与分叉链</h2>
+
+<h3>7.1 问题</h3>
+<p>DSH 的 fork 是<strong>独立会话</strong>：源码里普通 fork 不写 <code>parentSession</code>（只有 subagent 才带父 id），标题被自动改成 <code>原标题 (N)</code>。所以母会话在「TK」组里，fork 出来的 <code>主管线 (5)</code> 会落到「未分组」——用户看到的就是「分了组等于没分」。</p>
+
+<h3>7.2 识别分叉</h3>
+<table>
+  <tr><th>信号</th><th>强度</th><th>用法</th></tr>
+  <tr><td>projcache <code>identity.isSeeded === true</code></td><td>强（DSH fork 的确定标记）</td><td>直接判定为「继承历史的会话」</td></tr>
+  <tr><td><code>identity.inheritedEventCount &gt; 0</code></td><td>强</td><td>同上，兜底 isSeeded 缺失的情况</td></tr>
+  <tr><td>标题带 <code>(N)</code> 且创建时间不早于母会话</td><td>弱（保守匹配）</td><td>历史数据没有 seeded 字段时使用</td></tr>
+</table>
+
+<h3>7.3 聚链规则</h3>
+<ol>
+  <li><strong>分桶键</strong>：<code>workspaceId + 去掉序号后的标题</code>。例如「主管线」「主管线 (5)」「主管线 (6)」同桶；「框架」与「主管线」不同桶。</li>
+  <li><strong>排序</strong>：同桶按 <code>createdAt</code> 升序，ordinal 升序。</li>
+  <li><strong>选根</strong>：桶内第一个「未被 seeded 标记、且序号最小」的会话作为链首。若第一个就是 seeded（母会话已被删除/归档），则它自己当链首。</li>
+  <li><strong>挂载</strong>：链上其它会话只有满足「序号 &gt; 链首序号」才挂成子节点，避免把同名但无关的会话误并进来。</li>
+  <li><strong>祖先补位</strong>：如果链首不在当前分组里，但链上有后代在分组里，就把「分组内序号最小的那个后代」当作显示根，其余后代继续挂在它下面——保证不会出现「fork 因为母会话被移走而变成孤儿」。</li>
+</ol>
+
+<h3>7.4 组内渲染</h3>
+<ul>
+  <li>链首行显示 <code>▾/▸</code> + 子会话计数；子行缩进 14px、前面带 <code>└</code>，可继续逐层展开（支持 fork 的 fork）。</li>
+  <li>默认折叠，展开状态按会话 id 记在内存（刷新后回到折叠，避免列表过长）。</li>
+  <li>「未分组」区同样按链聚树，但只显示链首——分叉不会把未分组刷屏。</li>
+  <li>组头计数 = <strong>直接成员 + 全部分叉后代</strong>，所以「框架 11 + 4 个分叉」显示 15，而不是 11。</li>
+</ul>
+
+<h2 id="status">8. 状态灯</h2>
+
+<h3>8.1 三态语义</h3>
+<table>
+  <tr><th>灯</th><th>含义</th><th>数据来源</th></tr>
+  <tr><td><span class="dot b"></span>蓝色</td><td>会话正在运行</td><td><code>sessions.list</code> 行的 <code>running</code>；或 <code>sessionStatus.get(id).running</code></td></tr>
+  <tr><td><span class="dot y"></span>黄色</td><td>需要你决策：等待审批 / 等待回答</td><td><code>sessionStatus.get(id).pendingInteraction</code></td></tr>
+  <tr><td><span class="dot g"></span>绿色</td><td>已完成、但你还没查看</td><td><code>sessionStatus.get(id).completionUnread === true</code></td></tr>
+  <tr><td>暗色圆点</td><td>空闲 / 已看过</td><td>以上都不成立</td></tr>
+</table>
+
+<h3>8.2 数据链路</h3>
+<pre><code>官方 Client                    插件 client.js
+────────────────────────────────────────────────────────
+sessions.list ────────┐
+uiSession.sessionStatus├──► liveClient（内存 Map）
+uiWorkspace           ─┘        │
+                                  ├──► Dot 组件（3s 轮询 + 两个订阅）
+Host /live-status ───────────────►│
+（projcache openStep / userQuestions）
+</code></pre>
+
+<ul>
+  <li><strong>蓝</strong>：<code>liveClient[id].running</code>，订阅 <code>sessions.list</code> 与 <code>uiSession.sessionStatus</code>，另加 3 秒兜底轮询。</li>
+  <li><strong>黄</strong>：<code>pendingInteraction</code> 存在即为黄色。官方只给 <code>kind</code> 字符串（域自定义），插件把未知 kind 统一归为「等待回答」，避免漏报。</li>
+  <li><strong>绿</strong>：<code>completionUnread</code>。官方在「非主视图会话停止运行」时置位，用户打开该会话后清除。</li>
+  <li><strong>Host 兜底</strong>：<code>/live-status</code> 从 projcache 读 <code>openStep</code>（运行中）与 <code>userQuestions.questions.active</code>（等回答），4 秒缓存，供「官方服务还没推过来」的瞬间使用。</li>
+</ul>
+
+<div class="note">
+  <strong>2026-12-08 的修复：</strong>此前绿点、黄点从不出现，因为 <code>inject</code> 里漏了 <code>uiSession</code>，<code>serviceCtx.uiSession</code> 恒为 <code>undefined</code>；蓝点能亮是因为 <code>sessions</code> 已注入、行上自带 <code>running</code>。修复 = 注入 <code>uiSession</code> + 统一走 <code>serviceOf()</code> 访问。
+</div>
+
+<h3>8.3 已知限制</h3>
+<ul>
+  <li><code>completionUnread</code> 只对「不是当前主视图」的会话置位；你正开着的那个不会显示绿点。</li>
+  <li>子代理（subagent）运行不单独出灯，只体现在父会话的 <code>runningSubagents</code>。</li>
+  <li>定时任务触发的后台会话，要等它真正停止后才会变绿。</li>
+</ul>
+
+<h2 id="interact">9. 交互</h2>
+
+<h3>9.1 拖拽</h3>
+<table>
+  <tr><th>动作</th><th>结果</th></tr>
+  <tr><td>会话拖到分组头</td><td>加入该分组（从原分组/未分组移除）</td></tr>
+  <tr><td>会话在组内上下拖</td><td>调整顺序（插入线 3px）</td></tr>
+  <tr><td>会话拖回「未分组」</td><td>移出分组</td></tr>
+  <tr><td>分组拖到另一分组上方/下方</td><td>变为同级</td></tr>
+  <tr><td>分组拖到另一分组中间</td><td>成为其子分组</td></tr>
+  <tr><td>分组拖到「未分组」区</td><td>移到顶层</td></tr>
+</table>
+<p>拖动中源行半透明；<code>dragenter/dragleave</code> 用 <code>relatedTarget</code> 判断是否真的离开容器，避免子元素冒泡把插入线清掉。</p>
+
+<h3>9.2 右键菜单</h3>
+<ul>
+  <li><strong>会话</strong>：在新标签打开 / 复制标题 / 重命名 / 填充色 / 移到分组 / 归档 / 移除分组。</li>
+  <li><strong>分组</strong>：新建会话到此分组 / 新建子分组 / 重命名 / 复制分组名 / 填充色 / 移到顶层 / 删除分组（组内会话回到未分组）。</li>
+  <li><strong>分区头</strong>（未分组 / 已归档）：折叠、填充色。</li>
+</ul>
+
+<h3>9.3 其他</h3>
+<ul>
+  <li>搜索：左上角放大镜，按标题/工作区过滤；<code>Esc</code> 关闭。</li>
+  <li>新建会话：点击「＋」或组菜单里的「新建会话」，会话自动带入当前分组。</li>
+  <li>自动归档：可对单条会话设「N 天后自动归档」，到点后进「已归档」分区，但仍可一键恢复。</li>
+  <li>最近颜色：调色盘顶部保留全局最近 9 色，自动去重、最近在前。</li>
+</ul>
+
+<h2 id="persist">10. 持久化与迁移</h2>
+
+<table>
+  <tr><th>存储</th><th>位置</th><th>作用</th></tr>
+  <tr><td>快速缓存</td><td><code>localStorage["dsh.session-groups.v1"]</code></td><td>同步读写，刷新不闪</td></tr>
+  <tr><td>稳定真源</td><td><code>~/.dsh/storages/session-groups/config.json</code></td><td>跨端口、跨标签页恢复；带 <code>config.backup.json</code></td></tr>
+</table>
+
+<p><strong>为什么要有 Host 镜像：</strong>DSH Web 端口每次启动都可能变（10125 → 8047 → …），而 localStorage 按 origin（协议+主机+端口）隔离。只存 localStorage 的话，换个端口分组就「凭空消失」。所以每次保存都同时 <code>POST /state</code>，启动时两边都有就取 <code>updatedAt</code> 更新的那份。</p>
+
+<h3>10.1 入口自愈</h3>
+<ul>
+  <li>桌面上的「DSH 会话分组」快捷方式打开的是 <code>/session-groups-api/auth-url</code> → 现算带 token 的地址 → 302 过去，端口变了也不用改书签。</li>
+  <li>如果已经吃到 401 页面：把地址换成 <code>http://127.0.0.1:&lt;当前端口&gt;/session-groups-api/landing</code>，它会先在同源把 cookie 种好再回首页。</li>
+</ul>
+
+<h2 id="limits">11. 已知边界</h2>
+<ol>
+  <li><strong>同名同工作区、但并非 fork 的会话</strong>：在缺少 seeded 字段的历史数据里，可能被保守规则并进同一条链。只会影响「带 (N) 后缀」的会话。</li>
+  <li><strong>母会话已归档</strong>：分叉会以自己为链首显示，节点不会丢，只是没有可展开的父行。</li>
+  <li><strong>官方 DOM 改版</strong>：面板靠 <code>[class*="regionArea"]</code> 与 <code>[data-sidebar-workspace-header]</code> 定位；官方大改类名时可能失配，此时用 <code>⋯ → 恢复官方工作区列表</code> 自救。</li>
+  <li><strong>跨端口</strong>：靠 Host 镜像恢复，最多丢失「最后一次保存前 1 秒内」的修改。</li>
+  <li><strong>主题变量</strong>：插件里不能用 <code>--dsw-alias-*</code>（在插件上下文不解析，会白字白底），一律 <code>color-mix(in srgb, currentColor N%, transparent)</code>。</li>
+</ol>
+
+<h2 id="versions">12. 版本历史</h2>
+<table>
+  <tr><th>版本</th><th>内容</th></tr>
+  <tr><td>v1.0.x</td><td>Host 清单 + 主区「会话分组」页面；官方视图/分组视图切换；localStorage 持久化</td></tr>
+  <tr><td>v1.1–1.3</td><td>改为 <code>shell.overlay</code> 停靠左栏，覆盖官方列表；标题行合并；搜索/新建</td></tr>
+  <tr><td>v1.4</td><td>拖拽排序、多层分组、组头整行折叠、填充色与最近 9 色</td></tr>
+  <tr><td>v1.5–1.7</td><td>三态状态灯雏形、自动归档、会话重命名、落地页与 <code>/auth-url</code></td></tr>
+  <tr><td>v1.8–1.9</td><td>右键菜单统一、插入线修复、Host 配置镜像、端口漂移自愈</td></tr>
+  <tr><td>v1.10.0</td><td>分叉会话跟随母会话归组；组内树状递归；组头计数含全链；<strong>修复 <code>uiSession</code> 未注入导致绿/黄灯不亮</strong></td></tr>
+</table>
+
+<h2 id="debug">13. 排障手册</h2>
+<table>
+  <tr><th>症状</th><th>原因</th><th>处置</th></tr>
+  <tr><td>整块面板白字白底</td><td>用了 <code>--dsw-alias-*</code> 主题变量</td><td>改 <code>color-mix(... currentColor ...)</code></td></tr>
+  <tr><td>「dsh web authentication required」</td><td>地址缺 launch token / cookie 失效</td><td>开 <code>/session-groups-api/auth-url</code> 或 <code>/landing</code></td></tr>
+  <tr><td>分组不见了</td><td>换了端口，localStorage 为空</td><td>检查 <code>~/.dsh/storages/session-groups/config.json</code>；必要时 POST /state 恢复</td></tr>
+  <tr><td>绿/黄灯不亮</td><td><code>inject</code> 缺 <code>uiSession</code></td><td>确认 <code>inject</code> 含 <code>uiSession</code>，并用 <code>serviceOf('uiSession')</code> 访问</td></tr>
+  <tr><td>改了 client.js 没生效</td><td>客户端脚本在页面加载时注入</td><td><span class="kbd">Ctrl</span>+<span class="kbd">Shift</span>+<span class="kbd">R</span> 强刷</td></tr>
+  <tr><td>改了 index.js 没生效</td><td>Host 插件在进程内</td><td>插件管理里关→开；或重启 DSH</td></tr>
+  <tr><td>面板只露几行</td><td><code>regionArea</code> 被折叠变矮</td><td>已修（下边界取 <code>max(box.bottom, innerHeight-48)</code>）</td></tr>
+</table>
+
+<h2 id="files">14. 文件与路由清单</h2>
+
+<pre><code>dsh-session-groups/
+├─ package.json          # dsh.client / dsh.bundle.patch / cordis.patch.yml
+├─ index.js              # Host：/session-groups-api/*
+├─ client.js             # Client：shell.overlay 面板（约 2.6k 行，无构建）
+├─ cordis.patch.yml
+├─ README.md
+└─ docs/DESIGN.html      # 本文档
+
+~/.dsh/storages/
+├─ workspace.json
+├─ session_projcache/sessions/*.json
+└─ session-groups/config.json (+ config.backup.json)
+</code></pre>
+
+<footer>
+  本文档随代码一起维护；接口/字段有变动时先改这里，再改实现。
+  仓库：<code>https://github.com/StarKnight1994/dsh-session-groups</code>
+</footer>
+
+</div>
+</body>
+</html>
