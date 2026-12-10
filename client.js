@@ -1917,6 +1917,13 @@ window.__ModuleLoader__.load({
         if (plan.added.length) setAutoNotice({ ids: plan.added })
       }, [data, byId, live, config, patch])
 
+      // 自动归档提示只做一次性告知：出现后 10 秒自动收起（不显示倒计时，也不用手动点 ×）。
+      React.useEffect(() => {
+        if (!autoNotice || !autoNotice.ids || !autoNotice.ids.length) return undefined
+        const t = window.setTimeout(() => setAutoNotice(null), 10000)
+        return () => window.clearTimeout(t)
+      }, [autoNotice])
+
       const hits = React.useMemo(() => {
         const q = query.trim().toLowerCase()
         if (!q) return []
