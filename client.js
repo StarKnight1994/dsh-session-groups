@@ -605,10 +605,37 @@ window.__ModuleLoader__.load({
 
     let lastOpenedTs = 0
 
+    /** 只读缓存：某次解析成功后留一份，避免 ctx 在个别窗口里晚挂载导致整段失效。 */
+    let cachedWs = null
+
+    /** 从当前 ctx 及其父级里找 uiWorkspace（个别窗口里服务挂在更上层的 scope）。 */
+    function lookupWs(base) {
+      let cur = base
+      for (let depth = 0; cur && depth < 4; depth += 1) {
+        try {
+          const ws = cur.uiWorkspace || (typeof cur.get === 'function' ? cur.get('uiWorkspace') : null)
+          if (ws && typeof ws.openSession === 'function') return ws
+        } catch (err) {}
+        cur = cur.parent || null
+      }
+      return null
+    }
+
     function service() {
-      if (!serviceCtx) return null
+      if (serviceCtx) {
+        const found = lookupWs(serviceCtx)
+        if (found) {
+          cachedWs = found
+          return found
+        }
+      }
+      return cachedWs
+    }
+
+    /** 官方侧栏里那条会话对应的 DOM（我们只是把它藏起来，节点还在）。 */
+    function officialRow(id) {
       try {
-        return serviceCtx.uiWorkspace || serviceCtx.get('uiWorkspace') || null
+        return document.querySelector('[data-row-key="session:' + id + '"]')
       } catch (err) {
         return null
       }
@@ -711,33 +738,50 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    function openSessionById(id) {
-      const ws = service()
-      const tryCall = (name) => {
-        if (!ws || typeof ws[name] !== 'function') return false
-        try {
-          ws[name](id)
-          return true
-        } catch (err) {
-          console.warn('[session-groups] ' + name + ' failed', err)
-        }
-        return false
-      }
-      if (tryCall('openSession') || tryCall('open')) {
+    /**
+     * 打开会话。优先走官方 uiWorkspace.openSession；服务偶发未就绪时短重试，
+     * 再不行就直接点官方侧栏里那一行（同一套官方逻辑，不依赖服务解析）。
+     */
+    async function openSessionById(id) {
+      const markOpened = () => {
         lastOpenedId = id
         lastOpenedTs = Date.now()
         markSeen(id)
-        // 打开即视为「已查看」：官方会在该会话成为 mainView 后自行清 completionUnread，
-        // 这里先乐观清一次，避免绿灯在刷新间隔里多亮几秒。
         const cur = liveClient[id]
         if (cur && cur.completionUnread) {
           liveClient[id] = { running: cur.running, pendingInteraction: cur.pendingInteraction, completionUnread: false }
           liveNotify()
         }
-        console.info('[session-groups] open', id)
         return true
       }
-      console.warn('[session-groups] no uiWorkspace service, cannot open', id)
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const ws = service()
+        if (ws && typeof ws.openSession === 'function') {
+          try {
+            ws.openSession(id)
+            console.info('[session-groups] open via uiWorkspace', id)
+            return markOpened()
+          } catch (err) {
+            console.warn('[session-groups] uiWorkspace.openSession failed', err)
+          }
+        }
+        const row = officialRow(id)
+        if (row) {
+          try {
+            row.click()
+            console.info('[session-groups] open via official row', id)
+            return markOpened()
+          } catch (err) {
+            console.warn('[session-groups] official row click failed', err)
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 60 : 250))
+      }
+      console.warn('[session-groups] cannot open session', id, {
+        hasCtx: !!serviceCtx,
+        cached: !!cachedWs,
+        hasUi: !!(serviceCtx && serviceCtx.uiWorkspace),
+      })
       return false
     }
 
@@ -1938,10 +1982,10 @@ window.__ModuleLoader__.load({
       }, [query, sessions, groupOf])
 
       const open = React.useCallback(
-        (sid) => {
+        async (sid) => {
           if (!sid) return false
-          const ok = openSessionById(sid)
-          if (!ok) setError('打开会话失败：拿不到 uiWorkspace 服务，请直接在左侧栏点击该会话。')
+          const ok = await openSessionById(sid)
+          if (!ok) setError('打开会话失败：请按 Ctrl+R 刷新一次页面后重试，或直接在左侧栏点击该会话。')
           else {
             setError('')
             setLastOpen(sid)
