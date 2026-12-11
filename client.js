@@ -1957,6 +1957,8 @@ window.__ModuleLoader__.load({
             seen.add(sid)
             const kids = (lineage.childrenOf.get(sid) || [])
               .filter((k) => {
+                const ks = byId.get(k.id)
+                if (!ks || ks.archived) return false
                 const own = groupOf(k.id)
                 return !own || own.id === gid
               })
@@ -2656,6 +2658,32 @@ window.__ModuleLoader__.load({
         return config.sessionColors[p.id] || ''
       }
 
+      // 拖到「会话外部」（面板空白处）= 解除分叉归属；普通会话拖到空白处不做任何事。
+      const outsideDrop = {
+        onDragOver: (e) => {
+          if (!isSessionDrag(e)) return
+          const payload = dragPayload
+          if (!payload || payload.kind !== 'session' || !lineage.parentOf.has(payload.id)) return
+          e.preventDefault()
+          e.stopPropagation()
+          try {
+            e.dataTransfer.dropEffect = 'move'
+          } catch (err) {
+            /* ignore */
+          }
+        },
+        onDrop: (e) => {
+          if (!isSessionDrag(e)) return
+          const payload = dragPayload
+          if (!payload || payload.kind !== 'session' || !payload.id) return
+          if (!lineage.parentOf.has(payload.id)) return
+          e.preventDefault()
+          e.stopPropagation()
+          dragPayload = null
+          actions.detach(payload.id)
+        }
+      }
+
       if (compact && geo) {
         const box = geo.box
         const header = geo.header
@@ -2672,7 +2700,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'sg2-headbar', style: { position: 'fixed', left: headLeft + 'px', right: Math.max(6, headRight) + 'px', top: (header ? header.top + Math.max(0, (header.height - 26) / 2) : box.top + 5) + 'px' } }, head),
           h(
             'div',
-            { className: 'sg2-body2', style: { position: 'fixed', left: box.left + 'px', top: bodyTop + 'px', width: Math.max(160, box.width) + 'px', height: bodyHeight + 'px' } },
+            { className: 'sg2-body2', style: { position: 'fixed', left: box.left + 'px', top: bodyTop + 'px', width: Math.max(160, box.width) + 'px', height: bodyHeight + 'px' }, ...outsideDrop },
             body
           ),
           menu ? h(MenuItems, { items: menu.items, x: menu.x, y: menu.y, onClose: () => setMenu(null) }) : null,
@@ -2698,7 +2726,7 @@ window.__ModuleLoader__.load({
         'div',
         { style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%' } },
         h('div', { className: 'sg2-headbar', style: { padding: '0 4px' } }, head),
-        h('div', { className: 'sg2-body2', style: { flex: 1, minHeight: 0 } }, body),
+        h('div', { className: 'sg2-body2', style: { flex: 1, minHeight: 0 }, ...outsideDrop }, body),
         menu ? h(MenuItems, { items: menu.items, x: menu.x, y: menu.y, onClose: () => setMenu(null) }) : null,
         colorPop
           ? h(ColorPop, {
