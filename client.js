@@ -1043,9 +1043,9 @@ window.__ModuleLoader__.load({
       '.sg2-over{box-shadow:inset 0 0 0 1px ' + ACCENT + '}' +
       // 当前打开会话：一条金色「彩带」从左扫到右（刷新一次扫一次），比描边/填充更容易与分组配色区分
       '.sg2-sess.sg2-cur{border-color:color-mix(in srgb, #e0a44a 55%, transparent);overflow:hidden}' +
-      '.sg2-sess.sg2-cur::before{content:"";position:absolute;inset:0;border-radius:5px;pointer-events:none;z-index:7;' +
-      'background:linear-gradient(100deg,rgba(255,214,120,0) 36%,rgba(255,205,110,.22) 43%,rgba(255,222,150,.62) 47.5%,rgba(255,238,186,.9) 50%,rgba(255,222,150,.62) 52.5%,rgba(255,205,110,.22) 57%,rgba(255,214,120,0) 64%);' +
-      'background-size:200% 100%;background-repeat:no-repeat;background-position:170% 0;' +
+      '.sg2-sess.sg2-cur::before{content:"";position:absolute;inset:0;border-radius:5px;pointer-events:none;z-index:7;mix-blend-mode:screen;' +
+      'background:linear-gradient(100deg,rgba(255,255,255,0) 43%,rgba(255,255,255,.10) 47%,rgba(255,214,120,.55) 49%,rgba(255,236,180,.85) 50%,rgba(255,214,120,.55) 51%,rgba(255,255,255,.10) 53%,rgba(255,255,255,0) 57%);' +
+      'background-size:220% 100%;background-repeat:no-repeat;background-position:170% 0;' +
       'animation:sg2-sweep 1.9s cubic-bezier(.45,.05,.35,1) infinite}' +
       '.sg2-sess.sg2-cur::after{content:"";position:absolute;inset:0;border-radius:5px;pointer-events:none;z-index:8;' +
       'background:linear-gradient(90deg,rgba(224,164,74,.85) 0,rgba(224,164,74,.28) 3px,rgba(224,164,74,0) 4px)}' +
