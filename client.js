@@ -1026,6 +1026,14 @@ window.__ModuleLoader__.load({
       '.sg2-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}' +
       '.sg2-count{font-size:10px;opacity:.45;flex:0 0 auto}' +
       '.sg2-time{font-size:10px;opacity:.42;flex:0 0 auto}' +
+      '.sg2-sess.sg2-prio{gap:4px}' +
+      '.sg2-sess.sg2-prio .sg2-name{font-size:11px;line-height:16px}' +
+      '.sg2-sess.sg2-prio .sg2-time{font-size:9px;opacity:.5}' +
+      '.sg2-plabel{flex:0 0 auto;font-size:9px;line-height:13px;padding:0 3px;border-radius:3px;border:1px solid transparent;opacity:.95}' +
+      '.sg2-plabel.p0{color:#ef8b86;background:rgba(226,114,110,.16);border-color:rgba(226,114,110,.4)}' +
+      '.sg2-plabel.p1{color:#7ea6f5;background:rgba(91,141,239,.16);border-color:rgba(91,141,239,.4)}' +
+      '.sg2-plabel.p2{color:#5fc292;background:rgba(76,175,125,.14);border-color:rgba(76,175,125,.36)}' +
+      '.sg2-plabel.p3{color:inherit;background:color-mix(in srgb,currentColor 8%,transparent);border-color:color-mix(in srgb,currentColor 18%,transparent);opacity:.6}' +
       '.sg2-more{opacity:0;font-size:13px;padding:0 4px;border-radius:4px;flex:0 0 auto}' +
       '.sg2-row:hover .sg2-more{opacity:.6}' +
       '.sg2-more:hover{background:color-mix(in srgb, currentColor 16%, transparent);opacity:1}' +
@@ -1033,15 +1041,16 @@ window.__ModuleLoader__.load({
       '.sg2-mini{font-size:11px;opacity:.5;padding:0 4px;border-radius:4px;cursor:pointer;flex:0 0 auto}' +
       '.sg2-mini:hover{background:color-mix(in srgb, currentColor 15%, transparent);opacity:1}' +
       '.sg2-over{box-shadow:inset 0 0 0 1px ' + ACCENT + '}' +
-      // 当前打开会话：沿边框转动的金色光环（比缩放脉冲明显），内部文字/底色不受影响
-      '.sg2-sess.sg2-cur{border-color:transparent}' +
-      '.sg2-sess.sg2-cur::before{content:"";position:absolute;inset:-1px;border-radius:6px;padding:1.5px;pointer-events:none;z-index:8;' +
-      'background:conic-gradient(from var(--sg2-ang),rgba(224,164,74,0) 0deg,rgba(224,164,74,.95) 70deg,rgba(224,164,74,.18) 150deg,rgba(224,164,74,0) 190deg,rgba(224,164,74,.95) 300deg,rgba(224,164,74,0) 360deg);' +
-      '-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude;' +
-      'animation:sg2-spin 1.9s linear infinite}' +
-      '.sg2-sess.sg2-cur::after{content:"";position:absolute;inset:0;border-radius:5px;pointer-events:none;z-index:7;box-shadow:0 0 9px rgba(224,164,74,.32) inset}' +
-      '@property --sg2-ang{syntax:"<angle>";initial-value:0deg;inherits:false}' +
-      '@keyframes sg2-spin{to{--sg2-ang:360deg}}' +
+      // 当前打开会话：一条金色「彩带」从左扫到右（刷新一次扫一次），比描边/填充更容易与分组配色区分
+      '.sg2-sess.sg2-cur{border-color:color-mix(in srgb, #e0a44a 55%, transparent);overflow:hidden}' +
+      '.sg2-sess.sg2-cur::before{content:"";position:absolute;inset:0;border-radius:5px;pointer-events:none;z-index:7;' +
+      'background:linear-gradient(100deg,rgba(255,214,120,0) 36%,rgba(255,205,110,.22) 43%,rgba(255,222,150,.62) 47.5%,rgba(255,238,186,.9) 50%,rgba(255,222,150,.62) 52.5%,rgba(255,205,110,.22) 57%,rgba(255,214,120,0) 64%);' +
+      'background-size:200% 100%;background-repeat:no-repeat;background-position:170% 0;' +
+      'animation:sg2-sweep 1.9s cubic-bezier(.45,.05,.35,1) infinite}' +
+      '.sg2-sess.sg2-cur::after{content:"";position:absolute;inset:0;border-radius:5px;pointer-events:none;z-index:8;' +
+      'background:linear-gradient(90deg,rgba(224,164,74,.85) 0,rgba(224,164,74,.28) 3px,rgba(224,164,74,0) 4px)}' +
+      '@keyframes sg2-sweep{0%{background-position:160% 0}55%{background-position:-60% 0}100%{background-position:-60% 0}}' +
+      '@media (prefers-reduced-motion: reduce){.sg2-sess.sg2-cur::before{animation:none;background-position:50% 0;opacity:.55}}' +
       '.sg2-sess.sg2-drag,.sg2-ghead.sg2-drag{opacity:.45}' +
       '.sg2-row.sg2-before::before{content:"";position:absolute;z-index:9;left:6px;right:6px;top:-1px;height:3px;border-radius:2px;background:' + ACCENT + ';box-shadow:0 0 0 1px color-mix(in srgb, ' + ACCENT + ' 40%, transparent)}' +
       '.sg2-row.sg2-after::after{content:"";position:absolute;z-index:9;left:6px;right:6px;bottom:-1px;height:3px;border-radius:2px;background:' + ACCENT + ';box-shadow:0 0 0 1px color-mix(in srgb, ' + ACCENT + ' 40%, transparent)}' +
@@ -1161,7 +1170,7 @@ window.__ModuleLoader__.load({
       return { parentOf, childrenOf, rootOf, chainSize }
     }
 
-    function SessionRow({ session, onOpen, onMenu, color, currentId, onDropTo, depth, kidCount, forkOpen, onToggleFork, isFork }) {
+    function SessionRow({ session, onOpen, onMenu, color, currentId, onDropTo, depth, kidCount, forkOpen, onToggleFork, isFork, prio }) {
       const [pos, setPos] = React.useState(null)
       const [dragging, setDragging] = React.useState(false)
       const isCurrent = currentId ? session.id === currentId : session.id === (lastOpenedId || '')
@@ -1202,7 +1211,7 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         {
-          className: 'sg2-row sg2-sess' + (isCurrent ? ' sg2-cur' : '') + (dragging ? ' sg2-drag' : '') + (pos === 'before' ? ' sg2-before' : pos === 'after' ? ' sg2-after' : '') + (indent > 0 ? ' sg2-fork' : ''),
+          className: 'sg2-row sg2-sess' + (isCurrent ? ' sg2-cur' : '') + (dragging ? ' sg2-drag' : '') + (pos === 'before' ? ' sg2-before' : pos === 'after' ? ' sg2-after' : '') + (indent > 0 ? ' sg2-fork' : '') + (prio ? ' sg2-prio' : ''),
           draggable: true,
           title: title,
           style:
@@ -1263,6 +1272,7 @@ window.__ModuleLoader__.load({
             ? h('span', { className: 'sg2-caret sg2-forkmark', title: '分叉自同一母会话' }, '└')
             : h('span', { className: 'sg2-caret sg2-hidden' }, ''),
         st ? h('span', { className: 'sg2-dot', title: st.label, style: { background: st.color, borderColor: st.color } }) : null,
+        prio ? h('span', { className: 'sg2-plabel p' + prio.rank, title: '优先级：' + prio.label }, prio.label) : null,
         h('span', { className: 'sg2-name' }, text(session.title || session.id, 80)),
         h('span', { className: 'sg2-time' }, relTime(session.updatedAt))
       )
@@ -1810,14 +1820,15 @@ window.__ModuleLoader__.load({
 
       // 优先模式：按状态分桶排序（待决策 → 运行中 → 跑完未看过 → 其它），桶内按更新时间倒序。
       // 每次渲染重算（量级几百条，成本可忽略），这样状态灯一变顺序就跟着变。
-      const priorityRank = (id) => {
+      const priorityInfo = (id) => {
         const st = statusOf(id)
         const label = (st && st.label) || ''
-        if (label.indexOf('等待') >= 0) return 0
-        if (label.indexOf('运行中') >= 0) return 1
-        if (label.indexOf('未查看') >= 0) return 2
-        return 3
+        if (label.indexOf('等待') >= 0) return { rank: 0, label: '待决策' }
+        if (label.indexOf('运行中') >= 0) return { rank: 1, label: '运行中' }
+        if (label.indexOf('未查看') >= 0) return { rank: 2, label: '待查看' }
+        return { rank: 3, label: '空闲' }
       }
+      const priorityRank = (id) => priorityInfo(id).rank
       const priorityRows = config.viewMode === 'priority'
         ? live.slice().sort((a, b) => priorityRank(a.id) - priorityRank(b.id) || (b.updatedAt || 0) - (a.updatedAt || 0))
         : []
@@ -2505,6 +2516,7 @@ window.__ModuleLoader__.load({
                         session: s,
                         color: config.sessionColors[s.id],
                         currentId: lastOpen,
+                        prio: priorityInfo(s.id),
                         onOpen: open,
                         onMenu: openMenu
                       })
