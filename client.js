@@ -91,7 +91,7 @@ window.__ModuleLoader__.load({
     }
 
     // 未分组会话闲置超过这个时长，插件在启动（页面加载）时自动归入「已归档」。
-    const AUTO_ARCHIVE_DAYS = 7
+    const AUTO_ARCHIVE_DAYS = 5
     const AUTO_ARCHIVE_MS = AUTO_ARCHIVE_DAYS * 24 * 60 * 60 * 1000
 
     /**
@@ -143,7 +143,9 @@ window.__ModuleLoader__.load({
         archivedColor: '',
         recentColors: [],
         seenAt: {},
-        forkParent: {}
+        forkParent: {},
+        forkDetached: [],
+        viewMode: 'groups'
       }
       const src = raw && typeof raw === 'object' ? raw : {}
       const out = Object.assign(base, {})
@@ -251,6 +253,16 @@ window.__ModuleLoader__.load({
         if (cid && pid && cid !== pid) forkParent[cid] = pid
       })
       out.forkParent = forkParent
+      // 被手动「拖出去解除归属」的分叉：永久不再按血缘挂回母会话。
+      const detached = []
+      const dsrc = Array.isArray(src.forkDetached) ? src.forkDetached : []
+      for (let i = 0; i < dsrc.length; i += 1) {
+        const sid = String(dsrc[i] || '').slice(0, 80)
+        if (!sid || detached.indexOf(sid) >= 0) continue
+        detached.push(sid)
+      }
+      out.forkDetached = detached
+      out.viewMode = src.viewMode === 'priority' ? 'priority' : 'groups'
       return out
     }
 
@@ -1795,6 +1807,20 @@ window.__ModuleLoader__.load({
         return official.concat(auto).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
       }, [sessions, config.autoArchived, byId])
       const autoArchivedSet = React.useMemo(() => new Set(config.autoArchived), [config.autoArchived])
+
+      // 优先模式：按状态分桶排序（待决策 → 运行中 → 跑完未看过 → 其它），桶内按更新时间倒序。
+      // 每次渲染重算（量级几百条，成本可忽略），这样状态灯一变顺序就跟着变。
+      const priorityRank = (id) => {
+        const st = statusOf(id)
+        const label = (st && st.label) || ''
+        if (label.indexOf('等待') >= 0) return 0
+        if (label.indexOf('运行中') >= 0) return 1
+        if (label.indexOf('未查看') >= 0) return 2
+        return 3
+      }
+      const priorityRows = config.viewMode === 'priority'
+        ? live.slice().sort((a, b) => priorityRank(a.id) - priorityRank(b.id) || (b.updatedAt || 0) - (a.updatedAt || 0))
+        : []
       const counts = (data && data.counts) || { sessions: sessions.length }
 
       const patch = React.useCallback((fn) => {
@@ -1840,6 +1866,18 @@ window.__ModuleLoader__.load({
       // 血缘要覆盖已归档会话：否则组里历史分叉会各自变成「根」，显示成一排平铺的孤儿。
       const lineage = React.useMemo(() => {
         const base = computeLineage(sessions)
+        // 手动解除归属的分叉：从血缘里摘掉，之后它就是独立会话。
+        const detached = new Set(config.forkDetached || [])
+        detached.forEach((id) => {
+          const p = base.parentOf.get(id)
+          if (!p) return
+          const kids = (base.childrenOf.get(p) || []).filter((k) => k.id !== id)
+          base.childrenOf.set(p, kids)
+          base.chainSize.set(p, kids.length + 1)
+          base.parentOf.delete(id)
+          base.rootOf.set(id, id)
+          base.chainSize.delete(id)
+        })
         const extra = config.forkParent || {}
         Object.keys(extra).forEach((childId) => {
           const parentId = extra[childId]
@@ -1863,7 +1901,7 @@ window.__ModuleLoader__.load({
           base.chainSize.set(parentId, kids.length + 1)
         })
         return base
-      }, [sessions, config.forkParent, byId])
+      }, [sessions, config.forkParent, config.forkDetached, byId])
 
       /**
        * 会话归属：先看它自己有没有被拖进某个分组；没被拖过就顺着 fork 血缘往上找
@@ -2199,6 +2237,17 @@ window.__ModuleLoader__.load({
             if (c.pool.indexOf(sid) < 0) c.pool.unshift(sid)
           })
         },
+        /* 解除分叉归属：拖到会话外部（未分组/空白处）时调用，之后它不再跟随母会话。 */
+        detach(sid) {
+          patch((c) => {
+            if (c.forkParent && c.forkParent[sid]) {
+              const next = Object.assign({}, c.forkParent)
+              delete next[sid]
+              c.forkParent = next
+            }
+            if ((c.forkDetached || []).indexOf(sid) < 0) c.forkDetached = (c.forkDetached || []).concat(sid)
+          })
+        },
         /* 全局最近使用色：任何调色盘选过的颜色都进这里，最多 9 个，最近在前。 */
         rememberColor(color) {
           const c = hexColor(color)
@@ -2288,6 +2337,7 @@ window.__ModuleLoader__.load({
             }
           } },
           { icon: '⑂', label: '分叉此会话', run: () => { void forkSessionHere(sid) } },
+          lineage.parentOf.get(sid) ? { icon: '⤴', label: '解除分叉归属', run: () => actions.detach(sid) } : null,
           null,
           { icon: '★', label: s.pinned ? '取消置顶' : '置顶会话', run: () => act(sid, s.pinned ? 'unpin' : 'pin') },
           s.archived
@@ -2303,7 +2353,7 @@ window.__ModuleLoader__.load({
         ]
         setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
         return false
-      }, [byId, groupOf, open, autoArchivedSet, undoAuto, sessions, load, forkSessionHere])
+      }, [byId, groupOf, open, autoArchivedSet, undoAuto, sessions, load, forkSessionHere, lineage, actions])
 
       const openFolderMenu = React.useCallback((kind, label, color, e) => {
         const x = (e && e.clientX) || 40
@@ -2346,6 +2396,18 @@ window.__ModuleLoader__.load({
         { className: 'sg2-titlebar' },
         h('span', { className: 'sg2-title', title: '自定义分组（只存本地，不动磁盘）' }, '自定义分组'),
         h('span', { className: 'sg2-sp' }),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'sg2-ib' + (config.viewMode === 'priority' ? ' sg2-primary' : ''),
+            title: config.viewMode === 'priority' ? '优先模式（点击切回分组）' : '分组模式（点击切到优先排序）',
+            onClick: () => patch((c) => {
+              c.viewMode = c.viewMode === 'priority' ? 'groups' : 'priority'
+            })
+          },
+          config.viewMode === 'priority' ? '⇅' : '▤'
+        ),
         h(
           'button',
           {
@@ -2433,7 +2495,20 @@ window.__ModuleLoader__.load({
                   onMenu: openMenu
                 })
               )
-            : (groupTree.get('') || []).map((g) =>
+            : config.viewMode === 'priority'
+              ? (priorityRows.length
+                  ? priorityRows.map((s) =>
+                      h(SessionRow, {
+                        key: 'pr:' + s.id,
+                        session: s,
+                        color: config.sessionColors[s.id],
+                        currentId: lastOpen,
+                        onOpen: open,
+                        onMenu: openMenu
+                      })
+                    )
+                  : h('div', { key: 'pr-empty', className: 'sg2-row', style: { opacity: 0.4, cursor: 'default' } }, '还没有会话'))
+              : (groupTree.get('') || []).map((g) =>
                 h(GroupRow, {
                   key: g.id,
                   group: g,
@@ -2451,10 +2526,10 @@ window.__ModuleLoader__.load({
                   onToggleFork: toggleFork
                 })
               ),
-          !query && (groupTree.get('') || []).length === 0
+          !query && config.viewMode !== 'priority' && (groupTree.get('') || []).length === 0
             ? h('div', { className: 'sg2-row sg2-pool-head', style: { opacity: 0.45, cursor: 'default' } }, '还没有分组 · 点右上角 ＋ 新建，把下面「未分组」里的会话拖进来')
             : null,
-          !query
+          !query && config.viewMode !== 'priority'
             ? h(
                 'div',
                 {
@@ -2476,7 +2551,10 @@ window.__ModuleLoader__.load({
                     dragPayload = null
                     if (!payload) return
                     if (payload.kind === 'group') actions.moveGroup(payload.id, null, 'root')
-                    else actions.unassign(payload.id)
+                    else if (lineage.parentOf.get(payload.id)) {
+                      actions.detach(payload.id)
+                      actions.unassign(payload.id)
+                    } else actions.unassign(payload.id)
                   }
                 },
                 h(
@@ -2519,7 +2597,7 @@ window.__ModuleLoader__.load({
                   : null
               )
             : null,
-          !query
+          !query && config.viewMode !== 'priority'
             ? h(
                 'div',
                 { className: 'sg2-pool' },
@@ -2566,7 +2644,7 @@ window.__ModuleLoader__.load({
           h(
             'span',
             { title: lastOpen ? '上次打开：' + lastOpen : '' },
-            lastOpen && byId.get(lastOpen) ? '已打开 · ' + text(byId.get(lastOpen).title || '', 20) : config.groups.length + ' 个分组'
+            lastOpen && byId.get(lastOpen) ? '已打开 · ' + text(byId.get(lastOpen).title || '', 20) : config.viewMode === 'priority' ? '优先排序 · ' + priorityRows.length + ' 个会话' : config.groups.length + ' 个分组'
           )
         )
       )
