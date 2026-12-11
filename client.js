@@ -142,7 +142,8 @@ window.__ModuleLoader__.load({
         poolColor: '',
         archivedColor: '',
         recentColors: [],
-        seenAt: {}
+        seenAt: {},
+        forkParent: {}
       }
       const src = raw && typeof raw === 'object' ? raw : {}
       const out = Object.assign(base, {})
@@ -240,6 +241,16 @@ window.__ModuleLoader__.load({
         seenAt[k] = v
       }
       out.seenAt = seenAt
+      // 右键「分叉此会话」留下的显式父子关系：新分叉刚建出来时官方投影缓存还是空的，
+      // 靠标题/seed 信号认不出它属于谁，所以这里自己记一份，保证它立刻挂到母会话下面。
+      const forkParent = {}
+      const fsrc = src.forkParent && typeof src.forkParent === 'object' ? src.forkParent : {}
+      Object.keys(fsrc).forEach((k) => {
+        const cid = String(k || '').slice(0, 80)
+        const pid = String(fsrc[k] || '').slice(0, 80)
+        if (cid && pid && cid !== pid) forkParent[cid] = pid
+      })
+      out.forkParent = forkParent
       return out
     }
 
@@ -672,7 +683,7 @@ window.__ModuleLoader__.load({
        等清单刷新 → 认领新 id」的方式补上这一步。 */
     let pendingNew = null
 
-    function createSessionInGroup(groupId, knownIds, workspaceId) {
+    function createSessionInGroup(groupId, knownIds, workspaceId, afterId) {
       const ws = service()
       if (!ws || typeof ws.startSession !== 'function') {
         console.warn('[session-groups] uiWorkspace.startSession unavailable')
@@ -686,7 +697,7 @@ window.__ModuleLoader__.load({
       } catch (err) {
         console.warn('[session-groups] read client session list failed', err)
       }
-      pendingNew = { groupId, known: knownIds || new Set(), knownClient, workspaceId, at: Date.now() }
+      pendingNew = { groupId, known: knownIds || new Set(), knownClient, workspaceId, after: afterId || null, at: Date.now() }
       try {
         ws.startSession(workspaceId)
         return true
@@ -713,7 +724,7 @@ window.__ModuleLoader__.load({
           if (p.knownClient.has(id)) continue
           if (p.known.has(id)) continue
           pendingNew = null
-          return { groupId: p.groupId, id }
+          return { groupId: p.groupId, id, after: p.after }
         }
       } catch (err) {
         /* 拿不到客户端清单就走 Host 兜底 */
@@ -733,7 +744,7 @@ window.__ModuleLoader__.load({
         if (p.known.has(s.id)) continue
         if (p.workspaceId && s.workspaceId !== p.workspaceId) continue
         pendingNew = null
-        return { groupId: p.groupId, id: s.id }
+        return { groupId: p.groupId, id: s.id, after: p.after }
       }
       return null
     }
@@ -1238,7 +1249,7 @@ window.__ModuleLoader__.load({
             }, forkOpen ? '▾' : '▸')
           : isFork
             ? h('span', { className: 'sg2-caret sg2-forkmark', title: '分叉自同一母会话' }, '└')
-            : h('span', { className: 'sg2-caret sg2-hidden' }, '·'),
+            : h('span', { className: 'sg2-caret sg2-hidden' }, ''),
         st ? h('span', { className: 'sg2-dot', title: st.label, style: { background: st.color, borderColor: st.color } }) : null,
         h('span', { className: 'sg2-name' }, text(session.title || session.id, 80)),
         h('span', { className: 'sg2-time' }, relTime(session.updatedAt))
@@ -1365,7 +1376,17 @@ window.__ModuleLoader__.load({
               }
             }
           },
-          h('span', { className: 'sg2-caret' }, on ? '▾' : '▸'),
+          sessionCount > 0 || kids.length > 0
+            ? h('span', {
+                className: 'sg2-caret sg2-group-toggle',
+                title: on ? '收起分组' : '展开分组',
+                onClick: (e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  actions.toggle(group.id)
+                }
+              }, on ? '▾' : '▸')
+            : h('span', { className: 'sg2-caret sg2-hidden' }, ''),
           editing
             ? h('input', {
                 className: 'sg2-rename',
@@ -1817,7 +1838,32 @@ window.__ModuleLoader__.load({
       )
 
       // 血缘要覆盖已归档会话：否则组里历史分叉会各自变成「根」，显示成一排平铺的孤儿。
-      const lineage = React.useMemo(() => computeLineage(sessions), [sessions])
+      const lineage = React.useMemo(() => {
+        const base = computeLineage(sessions)
+        const extra = config.forkParent || {}
+        Object.keys(extra).forEach((childId) => {
+          const parentId = extra[childId]
+          const child = byId.get(childId)
+          const parent = byId.get(parentId)
+          if (!child || !parent || child.archived || parent.archived) return
+          if (base.parentOf.get(childId) === parentId) return
+          // 先把它从旧父（如果启发式认错了）那里摘掉，再接到现在这条链上
+          const oldParent = base.parentOf.get(childId)
+          if (oldParent) {
+            const oldKids = base.childrenOf.get(oldParent) || []
+            const at = oldKids.findIndex((k) => k.id === childId)
+            if (at >= 0) oldKids.splice(at, 1)
+            base.childrenOf.set(oldParent, oldKids)
+          }
+          base.parentOf.set(childId, parentId)
+          const kids = (base.childrenOf.get(parentId) || []).filter((k) => k.id !== childId)
+          kids.push(child)
+          base.childrenOf.set(parentId, kids)
+          base.rootOf.set(childId, base.rootOf.get(parentId) || parentId)
+          base.chainSize.set(parentId, kids.length + 1)
+        })
+        return base
+      }, [sessions, config.forkParent, byId])
 
       /**
        * 会话归属：先看它自己有没有被拖进某个分组；没被拖过就顺着 fork 血缘往上找
@@ -2083,7 +2129,13 @@ window.__ModuleLoader__.load({
             const poolAt = c.pool.indexOf(sid)
             if (poolAt >= 0) c.pool.splice(poolAt, 1)
             if (!gid) {
-              const targetAt = targetSid ? c.pool.indexOf(targetSid) : -1
+              let targetAt = targetSid ? c.pool.indexOf(targetSid) : -1
+              // 目标会话可能压根没进过 pool 排序表（pool 只是「手动排序提示」），
+              // 这时先把目标补进去，保证新会话落在它正下方而不是被顶到最前面。
+              if (targetSid && targetAt < 0) {
+                c.pool.push(targetSid)
+                targetAt = c.pool.length - 1
+              }
               c.pool.splice(targetAt >= 0 ? (pos === 'after' ? targetAt + 1 : targetAt) : 0, 0, sid)
               return
             }
@@ -2175,12 +2227,12 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // 右键「新建会话到此分组」之后：等清单刷出新会话 id，直接把它归进那个分组。
+      // 右键「新建会话到分组 / 在下方新建会话」之后：等清单刷出新会话 id，直接把它归进目标分组。
       // 必须放在 actions 之后，否则 useEffect 定义期就会读到未初始化的 actions（TDZ）。
       React.useEffect(() => {
         if (!data) return
         const claimed = takePendingNewClient() || takePendingNew(sessions)
-        if (claimed) actions.moveSession(claimed.id, claimed.groupId, null, 'after')
+        if (claimed) actions.moveSession(claimed.id, claimed.groupId, claimed.after || null, 'after')
       }, [data, sessions, actions])
 
       // 撤销自动归档：只把自己记下的「自动归档」名单移出，不触碰官方归档状态
@@ -2194,6 +2246,33 @@ window.__ModuleLoader__.load({
         setAutoNotice(null)
       }, [autoNotice, patch])
 
+      // 右键「分叉此会话」：官方 uiWorkspace.forkSession 会回传新会话 id，
+      // 直接把它挂到当前会话正下方（有分组就进同一分组，没有就留在未分组）。
+      const forkSessionHere = React.useCallback(async (sid) => {
+        const ws = service()
+        if (!ws || typeof ws.forkSession !== 'function') {
+          console.warn('[session-groups] uiWorkspace.forkSession unavailable')
+          return false
+        }
+        const g = groupOf(sid)
+        try {
+          const childId = await ws.forkSession(sid)
+          if (childId) {
+            // 新分叉的投影缓存可能是空的，先记下父子关系，再插到母会话正下方
+            patch((c) => {
+              c.forkParent = Object.assign({}, c.forkParent || {}, { [childId]: sid })
+            })
+            actions.moveSession(childId, g ? g.id : null, sid, 'after')
+          }
+          setTimeout(() => { void load(true) }, 800)
+          setTimeout(() => { void load(true) }, 2500)
+          return true
+        } catch (err) {
+          console.warn('[session-groups] forkSession failed', err)
+          return false
+        }
+      }, [groupOf, actions, load, patch])
+
       const openMenu = React.useCallback((sid, e) => {
         const s = byId.get(sid)
         if (!s) return false
@@ -2201,6 +2280,14 @@ window.__ModuleLoader__.load({
         const items = [
           { icon: '↗', label: '打开会话', run: () => open(sid) },
           { icon: '✎', label: '重命名会话…', run: () => setRenamePop({ id: sid, value: s.title || '' }) },
+          { icon: '＋', label: '在下方新建会话', run: () => {
+            const known = new Set(sessions.map((x) => x.id))
+            if (createSessionInGroup(g ? g.id : null, known, s.workspaceId, sid)) {
+              setTimeout(() => { void load(true) }, 1200)
+              setTimeout(() => { void load(true) }, 3000)
+            }
+          } },
+          { icon: '⑂', label: '分叉此会话', run: () => { void forkSessionHere(sid) } },
           null,
           { icon: '★', label: s.pinned ? '取消置顶' : '置顶会话', run: () => act(sid, s.pinned ? 'unpin' : 'pin') },
           s.archived
@@ -2216,7 +2303,7 @@ window.__ModuleLoader__.load({
         ]
         setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
         return false
-      }, [byId, groupOf, open, autoArchivedSet, undoAuto])
+      }, [byId, groupOf, open, autoArchivedSet, undoAuto, sessions, load, forkSessionHere])
 
       const openFolderMenu = React.useCallback((kind, label, color, e) => {
         const x = (e && e.clientX) || 40
