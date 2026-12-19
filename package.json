@@ -1,0 +1,57 @@
+{
+  "name": "dsh-session-groups",
+  "version": "1.19.0",
+  "description": "Session grouping + multi-agent roles for DeepSeek Harness: nested virtual folders, drag & drop, status lights, persistent SOUL/MEMORY agents with pipeline boundaries, inter-agent messages and one-click backups in the left sidebar.",
+  "type": "module",
+  "icon": "./icon.svg",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "agent-store.js",
+    "agent-cli.mjs",
+    "backup.js",
+    "pipelines.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "sessions",
+    "sidebar",
+    "grouping",
+    "agents"
+  ],
+  "license": "MIT",
+  "author": "dsh-session-groups contributors",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/StarKnight1994/dsh-session-groups.git"
+  },
+  "homepage": "https://github.com/StarKnight1994/dsh-session-groups#readme",
+  "bugs": {
+    "url": "https://github.com/StarKnight1994/dsh-session-groups/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

@@ -1,0 +1,10 @@
+node_modules/
+*.log
+*.bak*
+.DS_Store
+Thumbs.db
+seed/
+seed-*.mjs
+backups/
+shots/
+local.json
