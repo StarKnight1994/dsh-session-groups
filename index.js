@@ -1033,7 +1033,7 @@ const routes = [
     path: '/health',
     run: async () => ({
       ok: true,
-      version: '1.20.0',
+      version: '1.21.0',
       wxFallbackAgent: WECHAT_DEFAULT_AGENT_NAME,
       wxWorkspaceRoot: WECHAT_WORKSPACE_ROOT,
       customBackupCli: CUSTOM_BACKUP_CLI,
