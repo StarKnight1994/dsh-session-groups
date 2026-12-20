@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-groups",
-  "version": "1.19.0",
+  "version": "1.20.0",
   "description": "Session grouping + multi-agent roles for DeepSeek Harness: nested virtual folders, drag & drop, status lights, persistent SOUL/MEMORY agents with pipeline boundaries, inter-agent messages and one-click backups in the left sidebar.",
   "type": "module",
   "icon": "./icon.svg",

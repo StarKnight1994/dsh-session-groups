@@ -836,7 +836,7 @@ window.__ModuleLoader__.load({
        等清单刷新 → 认领新 id」的方式补上这一步。 */
     let pendingNew = null
 
-    function createSessionInGroup(groupId, knownIds, workspaceId, afterId) {
+    function createSessionInGroup(groupId, knownIds, workspaceId, afterId, agentId) {
       const ws = service()
       if (!ws || typeof ws.startSession !== 'function') {
         console.warn('[session-groups] uiWorkspace.startSession unavailable')
@@ -850,7 +850,7 @@ window.__ModuleLoader__.load({
       } catch (err) {
         console.warn('[session-groups] read client session list failed', err)
       }
-      pendingNew = { groupId, known: knownIds || new Set(), knownClient, workspaceId, after: afterId || null, at: Date.now() }
+      pendingNew = { groupId, known: knownIds || new Set(), knownClient, workspaceId, after: afterId || null, agentId: agentId || '', at: Date.now() }
       try {
         ws.startSession(workspaceId)
         return true
@@ -877,7 +877,7 @@ window.__ModuleLoader__.load({
           if (p.knownClient.has(id)) continue
           if (p.known.has(id)) continue
           pendingNew = null
-          return { groupId: p.groupId, id, after: p.after }
+          return { groupId: p.groupId, id, after: p.after, agentId: p.agentId || '' }
         }
       } catch (err) {
         /* 拿不到客户端清单就走 Host 兜底 */
@@ -897,7 +897,7 @@ window.__ModuleLoader__.load({
         if (p.known.has(s.id)) continue
         if (p.workspaceId && s.workspaceId !== p.workspaceId) continue
         pendingNew = null
-        return { groupId: p.groupId, id: s.id, after: p.after }
+        return { groupId: p.groupId, id: s.id, after: p.after, agentId: p.agentId || '' }
       }
       return null
     }
@@ -3349,8 +3349,15 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!data) return
         const claimed = takePendingNewClient() || takePendingNew(sessions)
-        if (claimed) actions.moveSession(claimed.id, claimed.groupId, claimed.after || null, 'after')
-      }, [data, sessions, actions])
+        if (!claimed) return
+        actions.moveSession(claimed.id, claimed.groupId, claimed.after || null, 'after')
+        // 右键「在下方新建会话」：继承源会话的 Agent 绑定（与源会话同一角色；绑定失败只告警，不影响建会话）
+        if (claimed.agentId) {
+          agentFetch('POST', '/agents/bind', { sessionId: claimed.id, agentId: claimed.agentId })
+            .then(() => { loadAgents() })
+            .catch((err) => { console.warn('[session-groups] inherit agent binding for new session failed', err) })
+        }
+      }, [data, sessions, actions, loadAgents])
 
       // 撤销自动归档：只把自己记下的「自动归档」名单移出，不触碰官方归档状态
       const undoAuto = React.useCallback((ids) => {
@@ -3434,7 +3441,8 @@ window.__ModuleLoader__.load({
           { icon: '✎', label: '重命名会话…', run: () => setRenamePop({ id: sid, value: s.title || '' }) },
           { icon: '＋', label: '在下方新建会话', run: () => {
             const known = new Set(sessions.map((x) => x.id))
-            if (createSessionInGroup(g ? g.id : null, known, s.workspaceId, sid)) {
+            const bound = agentOf(sid)
+            if (createSessionInGroup(g ? g.id : null, known, s.workspaceId, sid, bound ? bound.id : '')) {
               setTimeout(() => { void load(true) }, 1200)
               setTimeout(() => { void load(true) }, 3000)
             }
@@ -3458,7 +3466,7 @@ window.__ModuleLoader__.load({
         ]
         setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
         return false
-      }, [byId, groupOf, open, autoArchivedSet, undoAuto, sessions, load, forkSessionHere, takeoverHere, lineage, actions, loadAgents])
+      }, [byId, groupOf, open, autoArchivedSet, undoAuto, sessions, load, forkSessionHere, takeoverHere, lineage, actions, loadAgents, agentOf])
 
       const openFolderMenu = React.useCallback((kind, label, color, e) => {
         const x = (e && e.clientX) || 40
