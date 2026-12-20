@@ -352,13 +352,20 @@ window.__ModuleLoader__.load({
       // 「本地有分组」才算真有内容；只有 autoArchived 不算（换端口后常出现的半残状态）。
       const localRich = local.groups.length > 0
       const remoteRich = !!(config.groups && config.groups.length)
-      const useRemote = localEmpty || (remoteRich && !localRich) || remoteAt > localStamp()
+      const ls = localStamp()
+      // 同一时间戳（同一版本）以 Host 为准：多窗口/多浏览器同时开着时，任何一方落后了都能
+      // 在下一轮对齐回 Host 的内容，不会拿旧内存配置把 Host 的新配置顶回去。
+      const sameStamp = ls > 0 && remoteAt === ls
+      const useRemote = localEmpty || (remoteRich && !localRich) || remoteAt > ls || sameStamp
       if (!useRemote) {
         // 本地比 Host 新（比如上次同步失败、或换了浏览器编辑过）→ 反向补写 Host
         if (!localEmpty) pushToHost(local)
         return
       }
-      storeState = normalizeConfig(config)
+      const next = normalizeConfig(config)
+      // 同一版本且内容一样：什么都没变，别通知重渲染（轮询时不空转）。
+      if (sameStamp && JSON.stringify(next) === JSON.stringify(local)) return
+      storeState = next
       markStamp(remoteAt || Date.now())
       if (saveTimer) {
         clearTimeout(saveTimer)
@@ -830,76 +837,52 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------- 新建会话并归入分组 ----------
-       走官方 uiWorkspace.startSession(workspaceId) 开一个空白新会话（与点「新建会话」同一条路径），
-       然后在会话列表里认出「刚出现且不在旧清单里」的那一条，把它塞进指定分组。
-       startSession 只接受 workspaceId，没有「挂到某个分组」的概念，所以这里用「记录旧 id 集合 →
-       等清单刷新 → 认领新 id」的方式补上这一步。 */
-    let pendingNew = null
-
-    function createSessionInGroup(groupId, knownIds, workspaceId, afterId, agentId) {
-      const ws = service()
-      if (!ws || typeof ws.startSession !== 'function') {
-        console.warn('[session-groups] uiWorkspace.startSession unavailable')
-        return false
-      }
-      let knownClient = new Set()
-      try {
-        const list = (serviceOf('sessions') || {}).list
-        const snap = list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
-        if (snap && Array.isArray(snap.ids)) knownClient = new Set(snap.ids)
-      } catch (err) {
-        console.warn('[session-groups] read client session list failed', err)
-      }
-      pendingNew = { groupId, known: knownIds || new Set(), knownClient, workspaceId, after: afterId || null, agentId: agentId || '', at: Date.now() }
-      try {
-        ws.startSession(workspaceId)
-        return true
-      } catch (err) {
-        console.warn('[session-groups] startSession failed', err)
-        pendingNew = null
-        return false
-      }
+       直接用会话控制器 sessions.create 建一个新会话（会回传新会话 id）。
+       不走官方 uiWorkspace.startSession：它会复用工作区里已有的空白会话（不产生新 id），
+       导致「在下方新建会话 / 新建会话到此分组」看不到新行、也无法认领落位。
+       落位（同组紧邻源会话正下方）由组件里的 placeNewBelow 负责。 */
+    function newSessionBase(workspaceId, cwd) {
+      if (workspaceId) return { workspaceId }
+      if (cwd) return { cwd }
+      return {}
     }
 
-    // 空白新会话可能还没落到 Host 的投影缓存里，所以优先用客户端会话清单认领。
-    function takePendingNewClient() {
-      const p = pendingNew
-      if (!p) return null
-      if (Date.now() - p.at > 60000) {
-        pendingNew = null
-        return null
-      }
+    function presetOfSession(sid) {
       try {
-        const list = (serviceOf('sessions') || {}).list
-        const snap = list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
-        const ids = snap && Array.isArray(snap.ids) ? snap.ids : []
-        for (const id of ids) {
-          if (p.knownClient.has(id)) continue
-          if (p.known.has(id)) continue
-          pendingNew = null
-          return { groupId: p.groupId, id, after: p.after, agentId: p.agentId || '' }
+        const sessions = sessionService()
+        const snap = sessions && sessions.list && typeof sessions.list.getSnapshot === 'function' ? sessions.list.getSnapshot() : null
+        const pv = snap && snap.byId && snap.byId[sid] && snap.byId[sid].projectionValues
+        if (pv && typeof pv.agentPreset === 'string' && pv.agentPreset) return pv.agentPreset
+      } catch (err) { /* 取不到就交给默认 preset */ }
+      return ''
+    }
+
+    async function createSessionInGroup(opts) {
+      const o = opts || {}
+      const sessions = sessionService()
+      if (!sessions || typeof sessions.create !== 'function') {
+        throw new Error('当前 DSH 版本没有会话控制器，无法新建会话')
+      }
+      const base = newSessionBase(o.workspaceId, o.cwd)
+      const preset = o.agentPreset || ''
+      let newId
+      try {
+        newId = await sessions.create(Object.assign({}, base, preset ? { agentPreset: preset } : {}))
+      } catch (err) {
+        if (!preset) throw err
+        console.warn('[session-groups] create session with preset failed, retry default', err)
+        newId = await sessions.create(base)
+      }
+      if (!newId) throw new Error('新建会话没有返回 id')
+      // 继承源会话的 Agent 绑定（绑定失败只告警，不影响建会话）
+      if (o.agentId) {
+        try {
+          await agentFetch('POST', '/agents/bind', { sessionId: newId, agentId: o.agentId })
+        } catch (err) {
+          console.warn('[session-groups] inherit agent binding for new session failed', err)
         }
-      } catch (err) {
-        /* 拿不到客户端清单就走 Host 兜底 */
       }
-      return null
-    }
-
-    function takePendingNew(sessions) {
-      const p = pendingNew
-      if (!p) return null
-      if (Date.now() - p.at > 60000) {
-        pendingNew = null
-        return null
-      }
-      for (const s of sessions || []) {
-        if (s.archived) continue
-        if (p.known.has(s.id)) continue
-        if (p.workspaceId && s.workspaceId !== p.workspaceId) continue
-        pendingNew = null
-        return { groupId: p.groupId, id: s.id, after: p.after, agentId: p.agentId || '' }
-      }
-      return null
+      return newId
     }
 
     /**
@@ -3344,21 +3327,6 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // 右键「新建会话到分组 / 在下方新建会话」之后：等清单刷出新会话 id，直接把它归进目标分组。
-      // 必须放在 actions 之后，否则 useEffect 定义期就会读到未初始化的 actions（TDZ）。
-      React.useEffect(() => {
-        if (!data) return
-        const claimed = takePendingNewClient() || takePendingNew(sessions)
-        if (!claimed) return
-        actions.moveSession(claimed.id, claimed.groupId, claimed.after || null, 'after')
-        // 右键「在下方新建会话」：继承源会话的 Agent 绑定（与源会话同一角色；绑定失败只告警，不影响建会话）
-        if (claimed.agentId) {
-          agentFetch('POST', '/agents/bind', { sessionId: claimed.id, agentId: claimed.agentId })
-            .then(() => { loadAgents() })
-            .catch((err) => { console.warn('[session-groups] inherit agent binding for new session failed', err) })
-        }
-      }, [data, sessions, actions, loadAgents])
-
       // 撤销自动归档：只把自己记下的「自动归档」名单移出，不触碰官方归档状态
       const undoAuto = React.useCallback((ids) => {
         const list = ids || (autoNotice && autoNotice.ids) || []
@@ -3370,6 +3338,58 @@ window.__ModuleLoader__.load({
         setAutoNotice(null)
       }, [autoNotice, patch])
 
+      // 新会话落位：紧跟源会话正下方。
+      // 源会话直接在某分组 → 同组紧跟其后；源会话是挂在分组里的分叉/同题子行 → 归到血缘祖先所在分组、
+      // 排在祖先之后（保证它出现在该分组里而不是掉回未分组）；谁都不在分组 → 未分组里紧跟源会话之后。
+      const placeNewBelow = React.useCallback((newId, sourceSid) => {
+        let gid = null
+        let anchor = sourceSid
+        const direct = groupOf(sourceSid)
+        if (direct) {
+          gid = direct.id
+        } else {
+          let cur = sourceSid
+          const seen = new Set([cur])
+          for (let i = 0; i < 30; i += 1) {
+            const p = lineage.parentOf.get(cur)
+            if (!p || seen.has(p)) break
+            seen.add(p)
+            const g = groupOf(p)
+            if (g) { gid = g.id; anchor = p; break }
+            cur = p
+          }
+        }
+        actions.moveSession(newId, gid, anchor, 'after')
+        return { gid, anchor }
+      }, [groupOf, lineage, actions])
+
+      // 右键「在下方新建会话」：新建空白会话 → 继承源会话 Agent（预设与绑定）→ 放到源会话正下方 → 打开。
+      const newSessionBelow = React.useCallback(async (sid) => {
+        const s = byId.get(sid)
+        if (!s) return false
+        const bound = agentOf(sid)
+        setError('')
+        try {
+          const newId = await createSessionInGroup({
+            workspaceId: s.workspaceId,
+            cwd: s.cwd,
+            agentPreset: presetOfSession(sid),
+            agentId: bound ? bound.id : ''
+          })
+          if (!newId) return false
+          placeNewBelow(newId, sid)
+          await open(newId)
+          if (bound) { try { loadAgents() } catch (err) {} }
+          setTimeout(() => { void load(true) }, 800)
+          setTimeout(() => { void load(true) }, 2500)
+          return true
+        } catch (err) {
+          console.warn('[session-groups] new session below failed', err)
+          setError('新建会话失败：' + ((err && err.message) || String(err)))
+          return false
+        }
+      }, [byId, agentOf, placeNewBelow, open, load, loadAgents])
+
       // 右键「分叉此会话」：官方 uiWorkspace.forkSession 会回传新会话 id，
       // 直接把它挂到当前会话正下方（有分组就进同一分组，没有就留在未分组）。
       const forkSessionHere = React.useCallback(async (sid) => {
@@ -3378,7 +3398,6 @@ window.__ModuleLoader__.load({
           console.warn('[session-groups] uiWorkspace.forkSession unavailable')
           return false
         }
-        const g = groupOf(sid)
         try {
           const childId = await ws.forkSession(sid)
           if (childId) {
@@ -3386,7 +3405,7 @@ window.__ModuleLoader__.load({
             patch((c) => {
               c.forkParent = Object.assign({}, c.forkParent || {}, { [childId]: sid })
             })
-            actions.moveSession(childId, g ? g.id : null, sid, 'after')
+            placeNewBelow(childId, sid)
           }
           setTimeout(() => { void load(true) }, 800)
           setTimeout(() => { void load(true) }, 2500)
@@ -3395,19 +3414,18 @@ window.__ModuleLoader__.load({
           console.warn('[session-groups] forkSession failed', err)
           return false
         }
-      }, [groupOf, actions, load, patch])
+      }, [placeNewBelow, load, patch])
 
       // 右键「接管此会话（新会话）」：413 / 上下文爆掉的会话救不回来，另开同工作区新会话并自动发出接管指令，
       // 新会话挂到源会话正下方（同组留在同组）。指令内容见模块级 takeoverPrompt（先读 TAKEOVER.md 再接手）。
       const takeoverHere = React.useCallback(async (sid) => {
         const s = byId.get(sid)
         if (!s) return false
-        const g = groupOf(sid)
         const bound = agentOf(sid)
         setError('')
         try {
           const newId = await createTakeoverSession(Object.assign({}, s, { agentId: bound ? bound.id : null }))
-          actions.moveSession(newId, g ? g.id : null, sid, 'after')
+          placeNewBelow(newId, sid)
           await open(newId)
           if (bound) { try { loadAgents() } catch (err) {} }
           setTimeout(() => { void load(true) }, 800)
@@ -3418,7 +3436,7 @@ window.__ModuleLoader__.load({
           setError('接管会话失败：' + ((err && err.message) || String(err)))
           return false
         }
-      }, [byId, groupOf, actions, open, load, agentOf, loadAgents])
+      }, [byId, placeNewBelow, open, load, agentOf, loadAgents])
 
       const openMenu = React.useCallback((sid, e) => {
         const s0 = byId.get(sid)
@@ -3439,14 +3457,7 @@ window.__ModuleLoader__.load({
         const items = [
           { icon: '↗', label: '打开会话', run: () => open(sid) },
           { icon: '✎', label: '重命名会话…', run: () => setRenamePop({ id: sid, value: s.title || '' }) },
-          { icon: '＋', label: '在下方新建会话', run: () => {
-            const known = new Set(sessions.map((x) => x.id))
-            const bound = agentOf(sid)
-            if (createSessionInGroup(g ? g.id : null, known, s.workspaceId, sid, bound ? bound.id : '')) {
-              setTimeout(() => { void load(true) }, 1200)
-              setTimeout(() => { void load(true) }, 3000)
-            }
-          } },
+          { icon: '＋', label: '在下方新建会话', run: () => { void newSessionBelow(sid) } },
           { icon: '⑂', label: '分叉此会话', run: () => { void forkSessionHere(sid) } },
           { icon: '🩺', label: '接管此会话（新会话）', run: () => { void takeoverHere(sid) } },
           lineage.parentOf.get(sid) ? { icon: '⤴', label: '解除分叉归属', run: () => actions.detach(sid) } : null,
@@ -3466,7 +3477,7 @@ window.__ModuleLoader__.load({
         ]
         setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
         return false
-      }, [byId, groupOf, open, autoArchivedSet, undoAuto, sessions, load, forkSessionHere, takeoverHere, lineage, actions, loadAgents, agentOf])
+      }, [byId, groupOf, open, autoArchivedSet, undoAuto, load, forkSessionHere, takeoverHere, lineage, actions, loadAgents, agentOf, newSessionBelow])
 
       const openFolderMenu = React.useCallback((kind, label, color, e) => {
         const x = (e && e.clientX) || 40
@@ -3486,11 +3497,20 @@ window.__ModuleLoader__.load({
             const members = rowsOf(gid).map((r) => r.session)
             const fallback = (byId.get(lastOpen) || {}).workspaceId
             const workspaceId = (members[0] || {}).workspaceId || fallback
-            const known = new Set(sessions.map((s) => s.id))
-            if (createSessionInGroup(gid, known, workspaceId)) {
-              setTimeout(() => { void load(true) }, 1200)
-              setTimeout(() => { void load(true) }, 3000)
-            }
+            void (async () => {
+              setError('')
+              try {
+                const newId = await createSessionInGroup({ workspaceId: workspaceId || '' })
+                if (!newId) return
+                actions.moveSession(newId, gid, null, 'after')
+                await open(newId)
+                setTimeout(() => { void load(true) }, 800)
+                setTimeout(() => { void load(true) }, 2500)
+              } catch (err) {
+                console.warn('[session-groups] new session in group failed', err)
+                setError('新建会话失败：' + ((err && err.message) || String(err)))
+              }
+            })()
           } },
           { icon: '＋', label: '新建子分组', run: () => actions.create(gid) },
           { icon: '✎', label: '重命名', run: () => actions.requestEdit(gid) },
@@ -3502,7 +3522,7 @@ window.__ModuleLoader__.load({
         ].filter(Boolean)
         setMenu({ items, x: e.clientX || 40, y: e.clientY || 40 })
         return false
-      }, [config, actions, sessions, rowsOf, byId, lastOpen, load])
+      }, [config, actions, rowsOf, byId, lastOpen, load, open])
 
       const head = h(
         'div',
@@ -4027,6 +4047,22 @@ window.__ModuleLoader__.load({
       // 从 Host 的稳定真源补齐配置（换端口 / 换浏览器 / 清了 localStorage 都能救回来）
       hydrateFromHost()
 
+      // 每 4 秒跟 Host 对齐一次：多个窗口/浏览器同时开着时，及时拿到别处的改动（Host 是唯一真源）。
+      // 页面不可见时不轮询，避免后台标签页空转；回到前台 / 窗口获得焦点时立刻补一次。
+      let statePoll = null
+      const pollState = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+        void hydrateFromHost()
+      }
+      statePoll = window.setInterval(pollState, 4000)
+      document.addEventListener('visibilitychange', pollState)
+      window.addEventListener('focus', pollState)
+      window.addEventListener('beforeunload', () => {
+        if (statePoll) window.clearInterval(statePoll)
+        document.removeEventListener('visibilitychange', pollState)
+        window.removeEventListener('focus', pollState)
+      })
+
       ctx.slots.inject('shell.overlay', function* () {
         yield ctx.slots.register({ name: 'shell.overlay', id: 'session-groups-panel' }, SafeOverlay)
       })
@@ -4048,7 +4084,6 @@ window.__ModuleLoader__.load({
     exports.__subagentGroupName = SUBAGENT_GROUP_NAME
     exports.__sessionStatusOf = sessionStatusOf
     exports.__createSessionInGroup = createSessionInGroup
-    exports.__takePendingNew = takePendingNew
 
     return module.exports
   }
