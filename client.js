@@ -90,15 +90,19 @@ window.__ModuleLoader__.load({
       return lum > 0.62 ? '#15171c' : '#ffffff'
     }
 
-    // 未分组会话闲置超过这个时长，插件在启动（页面加载）时自动归入「已归档」。
+    // 未分组会话（以及「Agent 子会话」托管分组里的子会话）闲置超过这个时长，插件自动归入「已归档」。
     const AUTO_ARCHIVE_DAYS = 5
     const AUTO_ARCHIVE_MS = AUTO_ARCHIVE_DAYS * 24 * 60 * 60 * 1000
+    // 自动归档的复查间隔：页面一直开着也会定时复查，不是只在启动时判一次。
+    const AUTO_ARCHIVE_CHECK_MS = 60 * 1000
 
     /**
-     * 「启动时一次性自动归档」的纯计算部分（方便单测）：
+     * 自动归档的纯计算部分（方便单测）：
      *   - 名单里仍闲置的保留；官方已归档/会话不存在的丢弃；有新活动的移出（回到未分组）；
-     *   - 未分组、未在名单、未手动撤销、闲置超过 7 天的追加进名单。
-     * @returns {{ next: string[], added: string[] }}
+     *   - 可归档对象 = 未分组会话 + 仍在「Agent 子会话」托管分组里的子会话；
+     *     已被拖进其它分组的从名单剔除（尊重手动分组）；
+     *   - 未在名单、未手动撤销、没在运行中、闲置超过 5 天的追加进名单。
+     * @returns {{ next: string[], added: string[], removed: string[] }}
      */
     function planAutoArchive(input) {
       const now = input.now
@@ -107,23 +111,39 @@ window.__ModuleLoader__.load({
       const archivedIds = input.autoArchived || []
       const skip = input.skip || null
       const byId = input.byId
+      const subagentGid = input.subagentGroupId || ''
       const get = (id) => (byId && typeof byId.get === 'function' ? byId.get(id) : byId ? byId[id] : null)
       const grouped = new Set()
-      groups.forEach((g) => (g.sessionIds || []).forEach((sid) => grouped.add(sid)))
+      let managed = null
+      groups.forEach((g) => {
+        if (subagentGid && g.id === subagentGid) managed = new Set(g.sessionIds || [])
+        else (g.sessionIds || []).forEach((sid) => grouped.add(sid))
+      })
+      // 可自动归档 = 未分组，或仍在「Agent 子会话」托管分组里；被用户拖到别的分组就不算。
+      const eligible = (id) => !grouped.has(id) || (managed !== null && managed.has(id))
       const stale = []
       const seen = new Set()
       archivedIds.forEach((id) => {
         const s = get(id)
         if (!s || s.archived || seen.has(id)) return
         seen.add(id)
+        if (s.running) return
+        if (!eligible(id)) return
         if (now - (s.updatedAt || 0) > AUTO_ARCHIVE_MS) stale.push(id)
       })
       const added = []
       live.forEach((s) => {
-        if (grouped.has(s.id) || seen.has(s.id) || (skip && skip.has(s.id))) return
+        if (seen.has(s.id) || (skip && skip.has(s.id))) return
+        if (!eligible(s.id)) return
+        // 正在跑的会话（例如还在工作的子会话）不算闲置，等活动结束后再计。
+        if (s.running) return
         if (now - (s.updatedAt || 0) > AUTO_ARCHIVE_MS) added.push(s.id)
       })
-      return { next: stale.concat(added), added: added }
+      return {
+        next: stale.concat(added),
+        added: added,
+        removed: archivedIds.filter((id) => stale.indexOf(id) < 0)
+      }
     }
 
     // 「由其它 agent 拉起的会话」专用分组：subagent 工具派生出来的子会话会回报给主会话，
@@ -2649,10 +2669,10 @@ window.__ModuleLoader__.load({
         setForkOpen((prev) => Object.assign({}, prev, { [sid]: !prev[sid] }))
       }, [])
       const [, bumpLive] = React.useState(0)
-      // 「超过一周没活动 → 自动归档」：只在每次页面加载（≈ DSH 启动）时校验一次。
+      // 「超过 5 天没活动 → 自动归档」：启动时判一次，页面开着时每 60 秒复查（节流）。
       const [autoNotice, setAutoNotice] = React.useState(null)
-      const autoRanRef = React.useRef(false)
-      // 用户手动撤销过的会话，本次运行内不再被自动归档（下次启动才会重新判定）。
+      const autoLastRunRef = React.useRef(0)
+      // 用户手动撤销过的会话，本次页面生命周期内不再被自动归档（刷新/重开 DSH 后重新判定）。
       const autoSkipRef = React.useRef(new Set())
       const searchRef = React.useRef(null)
 
@@ -2931,6 +2951,9 @@ window.__ModuleLoader__.load({
           const extra = live.filter((s) => groupIdOfSession(s.id) === gid).map((s) => s.id)
           const members = new Set(direct)
           extra.forEach((sid) => members.add(sid))
+          // 「Agent 子会话」托管分组里被自动归档的子会话：仍留在分组名下（恢复活动/取消归档时原位回来），
+          // 但界面上隐藏，和未分组的自动归档会话一样只在「已归档」里出现。
+          const hideAuto = (sid) => autoArchivedSet.has(sid) && !!config.subagentGroupId && gid === config.subagentGroupId
           const roots = []
           members.forEach((sid) => {
             const p = lineage.parentOf.get(sid)
@@ -2950,12 +2973,12 @@ window.__ModuleLoader__.load({
           const seen = new Set()
           const add = (sid, depth, isFork, ancestors) => {
             const s = byId.get(sid)
-            if (!s || s.archived || seen.has(sid)) return
+            if (!s || s.archived || hideAuto(sid) || seen.has(sid)) return
             seen.add(sid)
             const kids = (lineage.childrenOf.get(sid) || [])
               .filter((k) => {
                 const ks = byId.get(k.id)
-                if (!ks || ks.archived) return false
+                if (!ks || ks.archived || hideAuto(k.id)) return false
                 const own = groupOf(k.id)
                 return !own || own.id === gid
               })
@@ -2966,7 +2989,7 @@ window.__ModuleLoader__.load({
           roots.forEach((sid) => add(sid, 0, !!lineage.parentOf.get(sid), []))
           return rows
         },
-        [config, live, byId, lineage, groupIdOfSession, groupOf]
+        [config, live, byId, lineage, groupIdOfSession, groupOf, autoArchivedSet]
       )
 
       const groupTree = React.useMemo(() => {
@@ -3022,26 +3045,34 @@ window.__ModuleLoader__.load({
       }, [poolSessions, lineage, byId])
 
       /**
-       * 启动时的一次性校验：
-       *   - 仍在「未分组」、且最后活动早于 7 天前 → 记入 config.autoArchived（视觉上进「已归档」）；
-       *   - 已被自动归档、但又有新活动（或官方已归档/会话已不存在）→ 自动移出，回到未分组。
-       * 只在每个页面生命周期跑一次，不做实时判定。
+       * 自动归档复查（启动时立即一次 + 页面开着时每 60 秒一次，节流）：
+       *   - 仍在「未分组」或「Agent 子会话」托管分组、最后活动早于 5 天前、且没在运行中 → 记入 config.autoArchived（视觉上进「已归档」）；
+       *   - 已被自动归档、但又有新活动（或官方已归档/会话已不存在/被手动拖进别的分组/在运行中）→ 自动移出，回到原位。
+       * 用节流定时复查而不是「每页面生命周期只跑一次」：DSH 长时间不重启时，超过 5 天的会话也能及时归档。
        */
       React.useEffect(() => {
-        if (!data || autoRanRef.current) return
-        autoRanRef.current = true
-        const plan = planAutoArchive({
-          now: Date.now(),
-          autoArchived: config.autoArchived,
-          groups: config.groups,
-          live: live,
-          byId: byId,
-          skip: autoSkipRef.current
-        })
-        const next = plan.next
-        const changed = next.length !== config.autoArchived.length || next.some((id, i) => id !== config.autoArchived[i])
-        if (changed) patch((c) => { c.autoArchived = next })
-        if (plan.added.length) setAutoNotice({ ids: plan.added })
+        if (!data) return undefined
+        const check = () => {
+          const stamp = Date.now()
+          if (stamp - autoLastRunRef.current < AUTO_ARCHIVE_CHECK_MS) return
+          autoLastRunRef.current = stamp
+          const plan = planAutoArchive({
+            now: stamp,
+            autoArchived: config.autoArchived,
+            groups: config.groups,
+            live: live,
+            byId: byId,
+            skip: autoSkipRef.current,
+            subagentGroupId: config.subagentGroupId
+          })
+          const next = plan.next
+          const changed = next.length !== config.autoArchived.length || next.some((id, i) => id !== config.autoArchived[i])
+          if (changed) patch((c) => { c.autoArchived = next })
+          if (plan.added.length) setAutoNotice({ ids: plan.added })
+        }
+        check()
+        const timer = window.setInterval(check, AUTO_ARCHIVE_CHECK_MS)
+        return () => window.clearInterval(timer)
       }, [data, byId, live, config, patch])
 
       /**
@@ -3057,7 +3088,7 @@ window.__ModuleLoader__.load({
         const plan = planSubagentFiling({
           sessions: subagents,
           filed: cur.subagentFiled,
-          archived: subagents.filter((s) => s.archived || autoArchivedSet.has(s.id)).map((s) => s.id),
+          archived: subagents.filter((s) => s.archived || (cur.autoArchived || []).indexOf(s.id) >= 0).map((s) => s.id),
           grouped: subagents.filter((s) => groupOf(s.id)).map((s) => s.id)
         })
         if (!plan.todo.length && !plan.handled.length) return
@@ -3094,7 +3125,7 @@ window.__ModuleLoader__.load({
           }
           c.subagentFiled = next
         })
-      }, [data, sessions, autoArchivedSet, groupOf, patch])
+      }, [data, sessions, groupOf, patch])
 
       // 自动归档提示只做一次性告知：出现后 10 秒自动收起（不显示倒计时，也不用手动点 ×）。
       React.useEffect(() => {
